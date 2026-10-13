@@ -42,19 +42,27 @@ pub struct Loaded {
 /// what is in the clip — `gmax clips` leaves the ride's calibration beside each
 /// clip for exactly this reason. Which one was used is always announced, so
 /// preferring it is never silent.
-pub fn load(video: &Path, telemetry: Option<&Path>, opts: &LoadOptions) -> anyhow::Result<Loaded> {
+///
+/// `gps` repairs the positions from an external track, as `gmax telemetry
+/// --gps` does, and needs telemetry read from a video's own track.
+pub fn load(
+    video: &Path,
+    telemetry: Option<&Path>,
+    gps: Option<&Path>,
+    opts: &LoadOptions,
+) -> anyhow::Result<Loaded> {
     let (rendered, source) = if let Some(path) = telemetry {
         eprintln!("gmax: telemetry from {}", path.display());
-        (render(path, opts.max_dop, video)?, path.to_path_buf())
+        (render(path, gps, opts.max_dop, video)?, path.to_path_buf())
     } else {
         match sibling_telemetry(video) {
             Some(p) => {
                 eprintln!("gmax: telemetry from {}", p.display());
-                (render(&p, opts.max_dop, video)?, p)
+                (render(&p, gps, opts.max_dop, video)?, p)
             }
             None => {
                 eprintln!("gmax: telemetry from the track inside {}", video.display());
-                let r = render(video, opts.max_dop, video).map_err(|e| {
+                let r = render(video, gps, opts.max_dop, video).map_err(|e| {
                     e.context(
                         "no telemetry found: pass --telemetry, or run `gmax telemetry` on \
                          the original .360 first",
@@ -133,7 +141,12 @@ struct Rendered {
 /// most a lean angle -- nothing to fill the lean-rate, pitch and acceleration
 /// traces with, and no reliable tie to video frames. Read as a video instead,
 /// it failed with a complaint about MP4 boxes that said nothing useful.
-fn render(path: &Path, max_dop: f64, video: &Path) -> anyhow::Result<Rendered> {
+fn render(
+    path: &Path,
+    gps: Option<&Path>,
+    max_dop: f64,
+    video: &Path,
+) -> anyhow::Result<Rendered> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
@@ -148,6 +161,17 @@ fn render(path: &Path, max_dop: f64, video: &Path) -> anyhow::Result<Rendered> {
     let video_name = video.file_name().map(|s| s.to_string_lossy().to_string());
 
     if ext == "csv" {
+        // A CSV keeps only the fixes that survived, with no record of where
+        // the receiver failed or how late it ran, which is what the repair
+        // works from. It is done where the CSV is written.
+        if let Some(gpx) = gps {
+            anyhow::bail!(
+                "--gps repairs the camera's own fixes, which {} no longer has. Write the \
+                 CSV repaired instead: gmax telemetry <the .360> --gps {}",
+                path.display(),
+                gpx.display()
+            );
+        }
         // The viewer's contract is built from the CSV's own columns.
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -163,7 +187,7 @@ fn render(path: &Path, max_dop: f64, video: &Path) -> anyhow::Result<Rendered> {
         crate::mp4::Mp4::open(path).with_context(|| format!("reading {}", path.display()))?;
     let duration = file.duration_secs();
     let gpmf = crate::gpmf::from_mp4(&mut file)?;
-    let t = telemetry::compute(
+    let mut t = telemetry::compute(
         &gpmf,
         &telemetry::Options {
             max_dop,
@@ -172,6 +196,19 @@ fn render(path: &Path, max_dop: f64, video: &Path) -> anyhow::Result<Rendered> {
     )?;
     for w in &t.warnings {
         eprintln!("gmax: warning: {w}");
+    }
+    if let Some(gpx) = gps {
+        let (report, repaired) = crate::merge::repair_from_file(&mut t, gpx)?;
+        for w in &report.warnings {
+            eprintln!("gmax: warning: {w}");
+        }
+        eprintln!(
+            "gmax: positions repaired from {}: {repaired} fix(es) revived, {} of {} points \
+             from it",
+            gpx.display(),
+            report.points_external,
+            report.points_total
+        );
     }
     let mut out = Vec::new();
     telemetry::output::write_json_to(

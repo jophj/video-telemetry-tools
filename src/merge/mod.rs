@@ -382,6 +382,31 @@ pub fn slots_from_gpx(base: &Gpx) -> Vec<Slot> {
 /// can disturb: the merge may shift the *external* timestamps to align them,
 /// but a slot's position in the recording is fixed. Returns how many fixes
 /// were repaired; see [`apply_to_fixes`] for what else changes.
+/// Repair a recording's positions from an external GPX file, in place.
+///
+/// The whole of `gmax merge`, applied to telemetry rather than written out:
+/// align, merge, and fold the merged positions back into the fixes. Returns
+/// the merge's report, warnings included, and how many fixes were repaired;
+/// reporting either is the caller's business.
+pub fn repair_from_file(
+    t: &mut Telemetry,
+    gpx: &std::path::Path,
+) -> anyhow::Result<(Report, usize)> {
+    use anyhow::Context;
+    let external = crate::gpx::read_file(gpx)
+        .with_context(|| format!("reading {}", gpx.display()))?;
+    if external.points.is_empty() {
+        anyhow::bail!("{} contains no track points", gpx.display());
+    }
+    let slots = slots_from_telemetry(t);
+    if slots.is_empty() {
+        anyhow::bail!("this recording has no timestamped positions to align against");
+    }
+    let (merged, report) = merge(&slots, &external, &Options::default());
+    let repaired = apply_to_telemetry(t, &merged);
+    Ok((report, repaired))
+}
+
 pub fn apply_to_telemetry(t: &mut Telemetry, merged: &Gpx) -> usize {
     let clocked = t.t0.is_some();
     // Where the video starts on the GPMF timeline, which slot video times

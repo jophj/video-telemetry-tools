@@ -68,6 +68,12 @@ pub struct ViewerArgs {
     #[arg(long, value_name = "FILE", requires = "video")]
     pub telemetry: Option<PathBuf>,
 
+    /// Repair the first video's positions from an external GPS track, as
+    /// `gmax telemetry --gps` does. Needs telemetry read from the video
+    /// itself; for a CSV, write it with `gmax telemetry --gps` instead.
+    #[arg(long, value_name = "GPX", requires = "video")]
+    pub gps: Option<PathBuf>,
+
     /// Folder the page may pick other videos from, subfolders included.
     /// Defaults to the video's own folder, or the current one.
     #[arg(long, value_name = "DIR")]
@@ -561,6 +567,17 @@ impl GpxArgs {
 pub struct TelemetryArgs {
     /// GoPro .360, .mp4 or .lrv file.
     pub input: PathBuf,
+
+    /// Repair the camera's positions from an external GPS track first.
+    ///
+    /// The same merge `gmax merge` performs, applied before writing: the
+    /// external receiver's positions and speeds replace the camera's where its
+    /// own quality metrics say they are unsound, and its lagging positions are
+    /// re-timed. The IMU channels are the camera's throughout. The CSV this
+    /// writes is what `gmax viewer` reads beside a stitched rendering, so this
+    /// is how repaired positions reach the viewer.
+    #[arg(long, value_name = "GPX")]
+    pub gps: Option<PathBuf>,
 
     /// CSV output path. Defaults to <input stem>.telemetry.csv.
     #[arg(short, long)]

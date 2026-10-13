@@ -38,7 +38,7 @@ fn cmd_viewer(args: &gmax::cli::ViewerArgs) -> Result<()> {
     let initial = args
         .video
         .as_deref()
-        .map(|v| gmax::viewer::load(v, args.telemetry.as_deref(), &load))
+        .map(|v| gmax::viewer::load(v, args.telemetry.as_deref(), args.gps.as_deref(), &load))
         .transpose()?;
     let root = match (&args.root, &args.video) {
         (Some(r), _) => r.clone(),
@@ -51,6 +51,7 @@ fn cmd_viewer(args: &gmax::cli::ViewerArgs) -> Result<()> {
     gmax::viewer::serve(gmax::viewer::Options {
         initial,
         initial_telemetry: args.telemetry.clone(),
+        initial_gps: args.gps.clone(),
         root: Some(root),
         load,
         port: args.port,
@@ -800,22 +801,10 @@ fn cmd_encoders(args: &gmax::cli::EncodersArgs) -> Result<()> {
 /// engine sees the repaired positions while still reading the camera's own IMU
 /// channels straight from the telemetry.
 fn repair_positions(t: &mut telemetry::Telemetry, gpx: &std::path::Path, quiet: bool) -> Result<()> {
-    use gmax::merge;
-
-    let external = gmax::gpx::read_file(gpx)
-        .with_context(|| format!("reading {}", gpx.display()))?;
-    if external.points.is_empty() {
-        anyhow::bail!("{} contains no track points", gpx.display());
-    }
-    let slots = merge::slots_from_telemetry(t);
-    if slots.is_empty() {
-        anyhow::bail!("this recording has no timestamped positions to align against");
-    }
-    let (merged, report) = merge::merge(&slots, &external, &merge::Options::default());
+    let (report, repaired) = gmax::merge::repair_from_file(t, gpx)?;
     for w in &report.warnings {
         eprintln!("gmax: warning: {w}");
     }
-    let repaired = merge::apply_to_telemetry(t, &merged);
     if !quiet {
         print!("{}", report.summary());
         println!("repaired {repaired} previously unusable fix(es) from {}", gpx.display());
@@ -1149,10 +1138,13 @@ fn cmd_telemetry(args: &gmax::cli::TelemetryArgs, quiet: bool) -> Result<()> {
         frozen_run: args.frozen_run,
         ..Default::default()
     };
-    let t = telemetry::compute(&gpmf, &opts)?;
+    let mut t = telemetry::compute(&gpmf, &opts)?;
 
     for w in &t.warnings {
         eprintln!("gmax: warning: {w}");
+    }
+    if let Some(gpx) = &args.gps {
+        repair_positions(&mut t, gpx, quiet)?;
     }
 
     if !args.no_csv {

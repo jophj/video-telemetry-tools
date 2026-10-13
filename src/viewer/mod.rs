@@ -48,9 +48,10 @@ const MAX_BODY: u64 = 64 << 10;
 pub struct Options {
     /// The video to start on; `None` opens the page on the picker.
     pub initial: Option<Loaded>,
-    /// The telemetry file the first video was given explicitly, kept so that
-    /// picking that video again finds the same telemetry rather than none.
+    /// The telemetry and GPS repair the first video was given explicitly,
+    /// kept so that picking that video again loads it the same way.
     pub initial_telemetry: Option<PathBuf>,
+    pub initial_gps: Option<PathBuf>,
     /// The folder the page may pick videos from; `None` disables picking.
     pub root: Option<PathBuf>,
     /// How a video picked from the page is loaded.
@@ -73,13 +74,20 @@ struct Session {
     fps: Option<f64>,
 }
 
+/// How the first video was loaded, beyond what a pick would find by itself.
+struct Pinned {
+    video: PathBuf,
+    telemetry: Option<PathBuf>,
+    gps: Option<PathBuf>,
+}
+
 /// Everything a request handler needs, shared across the handler threads.
 struct Site {
     port: u16,
     root: Option<files::Root>,
     load: LoadOptions,
-    /// The first video and the telemetry it was explicitly given.
-    pinned: Option<(PathBuf, PathBuf)>,
+    /// The first video, and the telemetry and GPS repair it was given.
+    pinned: Option<Pinned>,
     current: RwLock<Option<Arc<Session>>>,
     /// Held while a video loads, so two picks in quick succession load one
     /// after the other instead of racing to be current.
@@ -148,8 +156,14 @@ pub fn serve(opts: Options) -> anyhow::Result<()> {
     let pinned = opts
         .initial
         .as_ref()
-        .zip(opts.initial_telemetry)
-        .and_then(|(v, t)| Some((v.video.canonicalize().ok()?, t)));
+        .filter(|_| opts.initial_telemetry.is_some() || opts.initial_gps.is_some())
+        .and_then(|v| {
+            Some(Pinned {
+                video: v.video.canonicalize().ok()?,
+                telemetry: opts.initial_telemetry,
+                gps: opts.initial_gps,
+            })
+        });
     let site = Arc::new(Site {
         port: opts.port,
         root,
@@ -264,12 +278,10 @@ fn respond_open(mut request: Request, site: &Site) -> std::io::Result<()> {
 
     let _one_at_a_time = site.loading.lock().unwrap_or_else(|e| e.into_inner());
     eprintln!("gmax: loading {}", video.display());
-    let telemetry = site
-        .pinned
-        .as_ref()
-        .filter(|(v, _)| *v == video)
-        .map(|(_, t)| t.as_path());
-    match load::load(&video, telemetry, &site.load) {
+    let pinned = site.pinned.as_ref().filter(|p| p.video == video);
+    let telemetry = pinned.and_then(|p| p.telemetry.as_deref());
+    let gps = pinned.and_then(|p| p.gps.as_deref());
+    match load::load(&video, telemetry, gps, &site.load) {
         Ok(loaded) => {
             site.install(loaded);
             respond_json(request, &site.info_json())
@@ -360,6 +372,9 @@ fn header(name: &str, value: &str) -> Header {
 fn respond_text(request: Request, body: &str, content_type: &str) -> std::io::Result<()> {
     request.respond(
         Response::from_string(body)
+            // Whole, with its length, however large: the body is already in
+            // memory, and tiny_http would otherwise chunk anything over 32 kB.
+            .with_chunked_threshold(usize::MAX)
             .with_header(header("Content-Type", content_type))
             // The page is compiled in, so a stale cached copy would be
             // confusing after an upgrade.

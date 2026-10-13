@@ -166,6 +166,45 @@ fn the_viewer_serves_a_sections_telemetry_and_video_ranges() {
 }
 
 #[test]
+fn the_viewer_repairs_a_sections_positions_from_the_phone() {
+    let video = section_or_skip!("gps_dropout");
+    let Some(phone) = crate::common::fixture(crate::common::REFERENCE_PHONE_GPX) else {
+        eprintln!("SKIP: the phone GPX is not present on this machine");
+        return;
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _viewer = Viewer(
+        Command::new(gmax_binary())
+            .arg("viewer")
+            .arg(&video)
+            .arg("--gps")
+            .arg(&phone)
+            .args(["--no-open", "--port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run gmax viewer"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let telemetry = loop {
+        if let Some(r) = request(port, "/telemetry.json", "") {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "the viewer never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let json = parse_json(&String::from_utf8_lossy(&telemetry.body));
+    let valid = json["gps_valid"].as_array().unwrap();
+    let fixed = valid.iter().filter(|v| v.as_u64() == Some(1)).count();
+    // Under two thirds from the camera alone; nearly all of it repaired.
+    assert!(fixed * 100 > valid.len() * 95, "{fixed} of {} have a fix", valid.len());
+}
+
+#[test]
 fn the_viewer_refuses_a_gpx_as_its_telemetry_by_name() {
     // Regression: a GPX fell through to the MP4 reader and was refused as
     // "not an ISO base media file". It has none of the per-frame channels the

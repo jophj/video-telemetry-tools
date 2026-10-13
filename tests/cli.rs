@@ -126,6 +126,18 @@ fn the_viewer_refuses_a_gpx_by_name() {
 }
 
 #[test]
+fn the_viewer_sends_a_csv_gps_repair_to_gmax_telemetry() {
+    // A CSV keeps only the fixes that survived, so there is nothing for the
+    // repair to work from; the refusal says where it can be done instead.
+    let out = run(&["viewer", "v.mp4", "--telemetry", "ride.csv", "--gps", "phone.gpx", "--no-open"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("gmax telemetry"), "{err}");
+    // And it needs a video to repair at all.
+    assert!(!run(&["viewer", "--gps", "phone.gpx", "--no-open"]).status.success());
+}
+
+#[test]
 fn a_bad_rotation_says_what_the_format_is() {
     let out = run(&["convert", "x.360", "--rotate", "1:2", "--dry-run"]);
     assert!(!out.status.success());

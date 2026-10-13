@@ -8,12 +8,12 @@ One binary, on macOS, Linux and Windows.
 
 ```
 gmax convert   <in.360> [--level] [--heading D] [-q high|max|av1|prores|h264]
-gmax telemetry <in.360> [-o out.csv] [--json]
+gmax telemetry <in.360> [-o out.csv] [--json] [--gps phone.gpx]
 gmax gpx       <in.360> [-o out.gpx]
 gmax merge     <base.360|base.gpx> --with external.gpx [-o merged.gpx]
 gmax analyse   <video|csv|gpx> [--json] [--chapters F] [--edl F] [--cues F]
 gmax clips     <in.360|in.mp4> [--top N] [--metric LIST] | [--ss S [--duration S]]
-gmax viewer    [video] [--telemetry F] [--root DIR] [--port 8360]
+gmax viewer    [video] [--telemetry F] [--gps phone.gpx] [--root DIR] [--port 8360]
 gmax encoders  [--accel gpu|cpu]
 ```
 
@@ -180,7 +180,7 @@ a vehicle-frame IMU and so are camera-only.
 Works on a video, a telemetry CSV or any GPX — including a phone export, which
 is how it is checked against the reference implementation.
 
-`analyse` and `clips` both take `--gps <GPX>`, which runs the merge above in
+`analyse`, `clips` and `telemetry` all take `--gps <GPX>`, which runs the merge above in
 memory and writes the repaired positions back onto the camera's own fixes
 before ranking. That is not the same as ranking the merged GPX: a GPX carries
 lean angle and longitudinal acceleration and nothing else, so ranking one
@@ -298,6 +298,20 @@ is picked, telemetry and moments included. Started with no video at all,
 `gmax viewer` opens on that picker. Nothing outside the folder can be listed
 or opened: every path is resolved, symlinks included, and refused unless it is
 still inside.
+
+**Better positions.** The camera's own GPS is the weak part of its telemetry;
+on the reference ride it has no fix for 47% of the samples, and its positions
+run 4 s late. To view a ride with a phone's track merged in, write the CSV
+repaired, beside the stitched video, and the viewer picks it up:
+
+```sh
+gmax telemetry GS010527.360 --gps phone.gpx   # 53% -> 97% of samples with a fix
+gmax viewer GS010527_proxy.mp4
+```
+
+For a video whose telemetry is read from its own track, `gmax viewer --gps
+phone.gpx` does the same at load time. Either way it applies to that ride
+only: picking another video in the page loads that one unrepaired.
 
 Telemetry comes from an explicit `--telemetry` file, a sibling CSV, or the
 video's own GPMF track — the CSV before the track because a viewer is usually
