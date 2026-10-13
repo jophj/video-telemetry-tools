@@ -13,7 +13,7 @@ gmax gpx       <in.360> [-o out.gpx]
 gmax merge     <base.360|base.gpx> --with external.gpx [-o merged.gpx]
 gmax analyse   <video|csv|gpx> [--json] [--chapters F] [--edl F] [--cues F]
 gmax clips     <in.360|in.mp4> [--top N] [--metric LIST] | [--ss S [--duration S]]
-gmax viewer    <video> [--telemetry F] [--port 8360]
+gmax viewer    [video] [--telemetry F] [--root DIR] [--port 8360]
 gmax encoders  [--accel gpu|cpu]
 ```
 
@@ -273,16 +273,45 @@ at 0:
 
 ### `viewer` — watch it back
 
-Serves a self-contained WebGL 360 player with a lean gauge, g-meter and lean
-trace, on `127.0.0.1:8360`. Telemetry comes from an explicit `--telemetry`
-file, the video's own GPMF track, or a sibling CSV — the last because a viewer
-is usually pointed at a stitched or proxy rendering, which has none of its own.
+Serves a WebGL 360 player with the ride's telemetry over it, on
+`127.0.0.1:8360`:
+
+- **Gauges** — lean, speed, a g-meter and the IMU channels, hidden with `H`.
+- **Whole-ride strip** — the lean envelope and speed over the full video, with
+  GPS gaps shaded and the ranked moments marked; click anywhere to go there.
+- **Detail graph** — any one or two of lean, speed, lateral and longitudinal
+  g, total g, pitch and lean rate, either side of the playhead.
+- **Moments** — the ride's highlights, ranked as `gmax analyse` ranks them;
+  click one, or `N`/`P`, to jump there with a few seconds' run-up.
+- **Map** — the GPS track, coloured by lean or speed, with the current
+  position; click the track to jump there. No tiles, so it works offline.
+- **Clip** — mark in and out with `I` and `O`, and copy the
+  `gmax clips --ss … --duration …` command that cuts it.
+- **Rider view** — rolls the camera with the bike, as the rider saw it (`R`).
+- **Align** — data offset, lean trim and rate, saved per video.
+
+`?` lists every shortcut.
+
+**Another video, without a restart.** `Open…` (or `B`) browses the folder the
+viewer was started on — the video's own, or `--root DIR` — and loads whatever
+is picked, telemetry and moments included. Started with no video at all,
+`gmax viewer` opens on that picker. Nothing outside the folder can be listed
+or opened: every path is resolved, symlinks included, and refused unless it is
+still inside.
+
+Telemetry comes from an explicit `--telemetry` file, a sibling CSV, or the
+video's own GPMF track — the CSV before the track because a viewer is usually
+pointed at a stitched or proxy rendering, which has none of its own. Moments
+rank braking and acceleration from the IMU whenever the telemetry has it: a
+CSV repeats each 10 Hz GPS speed over three 30 Hz rows, and differencing that
+pins every braking moment at the ceiling.
 
 Frame stepping uses the video's own frame rate, read from its container. The
 server answers only requests addressed to it by its loopback name and port, so
-a web page cannot reach it by rebinding its own domain to `127.0.0.1`, and
-each request is served on its own thread, so a stalled video download never
-holds up the page.
+a web page cannot reach it by rebinding its own domain to `127.0.0.1`; and a
+switch of video must carry a header that another site's page cannot add
+without the server's permission, which it never gives. Each request is served
+on its own thread, so a stalled video download never holds up the page.
 
 ### `encoders` — what this machine can actually do
 

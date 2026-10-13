@@ -29,142 +29,33 @@ fn run() -> Result<()> {
 }
 
 fn cmd_viewer(args: &gmax::cli::ViewerArgs) -> Result<()> {
-    // The viewer needs the telemetry as its own JSON. Three ways to get it, in
-    // order of preference: an explicit file, a sibling CSV, or the video's own
-    // GPMF track.
-    //
-    // The sibling beats the embedded track deliberately. A file someone put
-    // there is a considered answer; a GPMF track is only raw sensor data, and
-    // on a clip cut out of a longer ride it is data that cannot be calibrated
-    // from what is in the clip — `gmax clips` leaves the ride's calibration
-    // beside each clip for exactly this reason. Which one was used is always
-    // announced, so preferring it is never silent.
-    let (json, source) = if let Some(path) = &args.telemetry {
-        eprintln!("gmax: telemetry from {}", path.display());
-        (telemetry_json_from(path, args.max_dop, Some(&args.video))?, path.clone())
-    } else {
-        // A stitched proxy has no telemetry of its own and its stem carries a
-        // suffix the sibling's does not, so look under both spellings.
-        let sibling = [
-            Some(gmax::cli::with_extension(&args.video, "telemetry.csv")),
-            strip_suffix_variant(&args.video),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|p| p.exists());
-        match sibling {
-            Some(p) => {
-                eprintln!("gmax: telemetry from {}", p.display());
-                (telemetry_json_from(&p, args.max_dop, Some(&args.video))?, p)
-            }
-            None => {
-                eprintln!("gmax: telemetry from the track inside {}", args.video.display());
-                let json = telemetry_json_from(&args.video, args.max_dop, Some(&args.video))
-                    .map_err(|e| {
-                        e.context(
-                            "no telemetry found: pass --telemetry, or run `gmax telemetry` on \
-                             the original .360 first",
-                        )
-                    })?;
-                (json, args.video.clone())
-            }
-        }
+    let load = gmax::viewer::LoadOptions {
+        max_dop: args.max_dop,
+        top: args.top,
     };
-
+    // The first video is loaded before the server starts, so a file that
+    // cannot be played fails the command rather than an empty page.
+    let initial = args
+        .video
+        .as_deref()
+        .map(|v| gmax::viewer::load(v, args.telemetry.as_deref(), &load))
+        .transpose()?;
+    let root = match (&args.root, &args.video) {
+        (Some(r), _) => r.clone(),
+        (None, Some(v)) => match v.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        },
+        (None, None) => std::path::PathBuf::from("."),
+    };
     gmax::viewer::serve(gmax::viewer::Options {
-        video: args.video.clone(),
-        telemetry_json: json,
-        telemetry_source: source.file_name().map(|s| s.to_string_lossy().to_string()),
-        fps: video_frame_rate(&args.video),
+        initial,
+        initial_telemetry: args.telemetry.clone(),
+        root: Some(root),
+        load,
         port: args.port,
         open_browser: !args.no_open,
     })
-}
-
-/// The video's frame rate, from its own sample table.
-///
-/// Read from the container rather than assumed, so the viewer's frame step is
-/// one frame of *this* video: 29.97 for the Max 2, but 25, 50 or 60 for a
-/// proxy or another camera. `None` for a file this reader cannot open, and
-/// the page falls back to 29.97.
-fn video_frame_rate(video: &std::path::Path) -> Option<f64> {
-    let file = gmax::mp4::Mp4::open(video).ok()?;
-    let track = file.tracks_by_handler("vide").into_iter().next()?;
-    track.mean_sample_duration().map(|d| 1.0 / d)
-}
-
-/// `GS010527_proxy.mp4` -> `GS010527.telemetry.csv`.
-///
-/// A viewer is usually pointed at a stitched or proxy rendering, whose stem
-/// carries a suffix the telemetry file does not have.
-fn strip_suffix_variant(video: &std::path::Path) -> Option<std::path::PathBuf> {
-    let stem = video.file_stem()?.to_string_lossy().to_string();
-    for suffix in ["_equirect", "_proxy", "_stitched", "_hud"] {
-        if let Some(base) = stem.strip_suffix(suffix) {
-            return Some(video.with_file_name(format!("{base}.telemetry.csv")));
-        }
-    }
-    None
-}
-
-/// Render the viewer's JSON from a video or a CSV.
-///
-/// A GPX is refused by name. The viewer plays per-frame IMU channels against
-/// the video, and a GPX has positions at its receiver's own cadence and at
-/// most a lean angle -- nothing to fill the lean-rate, pitch and acceleration
-/// traces with, and no reliable tie to video frames. Read as a video instead,
-/// it failed with a complaint about MP4 boxes that said nothing useful.
-fn telemetry_json_from(
-    path: &std::path::Path,
-    max_dop: f64,
-    video: Option<&std::path::Path>,
-) -> Result<String> {
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    if ext == "gpx" {
-        anyhow::bail!(
-            "{} is a GPX, which the viewer cannot play: it needs the camera's per-frame \
-             channels. Pass the camera's video, or the CSV `gmax telemetry` writes from it",
-            path.display()
-        );
-    }
-    let video_name = video
-        .and_then(|v| v.file_name())
-        .map(|s| s.to_string_lossy().to_string());
-
-    if ext == "csv" {
-        // The viewer's contract is built from the CSV's own columns.
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        return gmax::telemetry::output::json_from_csv(&text, video_name.as_deref(), None)
-            .with_context(|| format!("converting {}", path.display()));
-    }
-
-    let mut file = gmax::mp4::Mp4::open(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let duration = file.duration_secs();
-    let gpmf = gmax::gpmf::from_mp4(&mut file)?;
-    let t = telemetry::compute(
-        &gpmf,
-        &telemetry::Options {
-            max_dop,
-            ..Default::default()
-        },
-    )?;
-    for w in &t.warnings {
-        eprintln!("gmax: warning: {w}");
-    }
-    let mut out = Vec::new();
-    gmax::telemetry::output::write_json_to(
-        &t,
-        &mut out,
-        video_name.as_deref(),
-        Some(duration),
-        path.file_name().map(|s| s.to_string_lossy().to_string()).as_deref(),
-    )?;
-    Ok(String::from_utf8(out)?)
 }
 
 /// Where a clip's calibration sits: `<clip stem>.telemetry.csv`.

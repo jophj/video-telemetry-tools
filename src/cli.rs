@@ -60,12 +60,22 @@ pub enum Command {
 #[derive(Args, Debug)]
 pub struct ViewerArgs {
     /// The video to play. A stitched equirectangular file, or a proxy of one.
-    pub video: PathBuf,
+    /// Leave it out to start on the page's video picker.
+    pub video: Option<PathBuf>,
 
-    /// Telemetry to overlay. Defaults to the telemetry inside the video, or a
-    /// sibling CSV when the video has none.
-    #[arg(long, value_name = "FILE")]
+    /// Telemetry to overlay on the first video. Defaults to a sibling CSV, or
+    /// the telemetry inside the video when it has none.
+    #[arg(long, value_name = "FILE", requires = "video")]
     pub telemetry: Option<PathBuf>,
+
+    /// Folder the page may pick other videos from, subfolders included.
+    /// Defaults to the video's own folder, or the current one.
+    #[arg(long, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+
+    /// Moments to rank per metric, for the page's moments list.
+    #[arg(long, default_value_t = 5, value_name = "N")]
+    pub top: usize,
 
     /// Port to listen on.
     #[arg(long, default_value_t = 8360)]
