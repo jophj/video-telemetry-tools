@@ -199,7 +199,7 @@ pub fn write_json_to<W: Write>(
         json_string(t.lean_sign.confidence.as_str())
     )?;
 
-    // Parallel arrays keyed by channel, which is what viewer.html expects.
+    // Parallel arrays keyed by channel, which is what the viewer page expects.
     write!(w, ",\"gps_valid\":[")?;
     for i in 0..t.n {
         if i > 0 {

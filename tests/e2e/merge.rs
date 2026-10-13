@@ -1,4 +1,5 @@
-//! `gmax merge`, and `clips --gps`, with the phone's GPX of the same ride.
+//! `gmax merge`, and `clips`/`telemetry --gps`, with the phone's GPX of the
+//! same ride.
 //!
 //! Assertions stay on what a merge must do — fill the camera's gap with the
 //! phone's positions and say how it aligned them — rather than on its
@@ -297,4 +298,34 @@ fn points_filled_into_a_gpx_bases_gap_carry_video_time() {
     );
     assert!(std::fs::read_to_string(&chapters).unwrap().contains("[CHAPTER]"));
     validate_gpx(&merged);
+}
+
+#[test]
+fn telemetry_gps_writes_a_csv_with_the_dropout_filled_from_the_phone() {
+    // `telemetry --gps` is how repaired positions reach the viewer: the CSV it
+    // writes is the one the viewer reads beside a stitched rendering.
+    let video = section_or_skip!("gps_dropout");
+    let Some(phone) = phone_or_skip() else { return };
+    let dir = Scratch::new("telemetry-gps");
+    let plain = dir.join("plain.csv");
+    let repaired = dir.join("repaired.csv");
+    gmax_ok(argv!["telemetry", &video, "-o", &plain]);
+    let run = gmax_ok(argv!["telemetry", &video, "--gps", &phone, "-o", &repaired]);
+    assert!(run.stdout.contains("repaired"), "{}", run.stdout);
+
+    let (plain, repaired) = (Csv::read(&plain), Csv::read(&repaired));
+    assert_eq!(plain.len(), repaired.len(), "the repair changed the IMU timeline");
+    let valid = |c: &Csv| (0..c.len()).filter(|&r| c.str(r, "gps_valid") == "1").count();
+    let (before, after) = (valid(&plain), valid(&repaired));
+    // The section is a dropout: the camera has a fix for under two thirds of
+    // it, and the phone, which never lost lock, fills nearly all the rest.
+    assert!(before * 3 < plain.len() * 2, "{before} of {} already valid", plain.len());
+    assert!(after * 100 > repaired.len() * 95, "only {after} of {} after", repaired.len());
+    assert!(
+        (0..repaired.len()).any(|r| repaired.str(r, "gps_source") == "external"),
+        "no row says its position came from the phone"
+    );
+    // The IMU channels are the camera's, untouched.
+    assert_eq!(plain.column("lean_deg"), repaired.column("lean_deg"));
+    assert_eq!(plain.column("accel_lon_g"), repaired.column("accel_lon_g"));
 }

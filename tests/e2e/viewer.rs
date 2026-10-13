@@ -100,6 +100,39 @@ fn the_viewer_serves_a_sections_telemetry_and_video_ranges() {
     assert_eq!(json["video"], "hard_corner.360");
     assert_eq!(json["ch"]["lean"].as_array().unwrap().len() as u64, n);
 
+    // The ride's moments, ranked from the same telemetry, every one of them
+    // placed inside this 11-second section.
+    let moments = request(port, "/moments.json", "").expect("no moments");
+    assert!(moments.status.starts_with("HTTP/1.1 200"), "{}", moments.status);
+    let m = parse_json(&String::from_utf8_lossy(&moments.body));
+    assert!(m["error"].is_null(), "{m}");
+    let lean = m["metrics"]["lean"]["entries"].as_array().unwrap();
+    assert!(!lean.is_empty(), "a hard corner with no lean moments");
+    assert!(lean[0]["leanDeg"].as_f64().unwrap().abs() > 25.0, "{}", lean[0]);
+    for metric in m["metrics"].as_object().unwrap().values() {
+        for e in metric["entries"].as_array().unwrap() {
+            let t = e["videoTimeSeconds"].as_f64().expect("a moment with no video time");
+            assert!((-0.5..=11.5).contains(&t), "a moment at {t} s of an 11 s section");
+        }
+    }
+    // Braking is ranked from the IMU, so it reads as braking, not as the
+    // 15 m/s² ceiling that differenced GPS speed pins it to.
+    for e in m["metrics"]["decel"]["entries"].as_array().unwrap() {
+        assert!(e["accelMps2"].as_f64().unwrap() < 12.0, "{e}");
+    }
+
+    // The section's own folder is the picker's root.
+    let files = request(port, "/api/files?dir=", "").expect("no listing");
+    let f = parse_json(&String::from_utf8_lossy(&files.body));
+    assert!(
+        f["videos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["name"] == "hard_corner.360" && v["raw360"] == true),
+        "{f}"
+    );
+
     // A ranged request, as a browser's video element makes when scrubbing.
     let r = request(port, "/video", "Range: bytes=1000-1999\r\n").expect("no response for a range");
     assert!(r.status.starts_with("HTTP/1.1 206"), "{}", r.status);
@@ -130,6 +163,45 @@ fn the_viewer_serves_a_sections_telemetry_and_video_ranges() {
         r.header("Content-Range"),
         Some(format!("bytes */{size}").as_str())
     );
+}
+
+#[test]
+fn the_viewer_repairs_a_sections_positions_from_the_phone() {
+    let video = section_or_skip!("gps_dropout");
+    let Some(phone) = crate::common::fixture(crate::common::REFERENCE_PHONE_GPX) else {
+        eprintln!("SKIP: the phone GPX is not present on this machine");
+        return;
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let _viewer = Viewer(
+        Command::new(gmax_binary())
+            .arg("viewer")
+            .arg(&video)
+            .arg("--gps")
+            .arg(&phone)
+            .args(["--no-open", "--port", &port.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("run gmax viewer"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let telemetry = loop {
+        if let Some(r) = request(port, "/telemetry.json", "") {
+            break r;
+        }
+        assert!(Instant::now() < deadline, "the viewer never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let json = parse_json(&String::from_utf8_lossy(&telemetry.body));
+    let valid = json["gps_valid"].as_array().unwrap();
+    let fixed = valid.iter().filter(|v| v.as_u64() == Some(1)).count();
+    // Under two thirds from the camera alone; nearly all of it repaired.
+    assert!(fixed * 100 > valid.len() * 95, "{fixed} of {} have a fix", valid.len());
 }
 
 #[test]

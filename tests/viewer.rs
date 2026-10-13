@@ -131,22 +131,36 @@ fn the_viewer_page_no_longer_compensates_for_fixed_bugs() {
     // source: the lateral sign flip and a 72-degree pitch to see past the
     // unlevelled horizon. If the page ever reverts, the viewer would show
     // lean backwards again.
-    let html = include_str!("../assets/viewer.html");
+    let js = gmax::viewer::VIEWER_JS;
     assert!(
-        html.contains("flipLateral:false"),
+        js.contains("flipLateral:false"),
         "the lateral sign flip must default to off"
     );
     assert!(
-        html.contains("const sign = () => A.flipLateral ? -1 : 1;"),
+        js.contains("const sign = () => A.flipLateral ? -1 : 1;"),
         "unflipped must be the default path"
     );
     assert!(
-        html.contains("const DEFAULT_VIEW = {yaw:0, pitch:0, roll:0, fov:95};"),
+        js.contains("const DEFAULT_VIEW = {yaw:0, pitch:0, roll:0, fov:95};"),
         "the default view must look straight ahead"
     );
-    // And the saved-state key must have moved, or a stale entry from the Python
-    // viewer would restore the old always-on flip.
-    assert!(html.contains("gopro-telemetry-viewer/align2"));
+    // A video with no alignment of its own starts from the old shared entry,
+    // and that entry's key must stay the bumped one, or a stale entry from the
+    // Python viewer would restore the old always-on flip.
+    assert!(js.contains("gopro-telemetry-viewer/align2"));
+    assert!(!js.contains("gopro-telemetry-viewer/align'"));
+}
+
+#[test]
+fn the_page_loads_its_own_assets() {
+    let html = gmax::viewer::INDEX_HTML;
+    assert!(html.contains(r#"<link rel="stylesheet" href="viewer.css">"#));
+    assert!(html.contains(r#"<script src="viewer.js"></script>"#));
+    // Nothing from the network: the viewer runs offline, from the binary.
+    for page in [html, gmax::viewer::VIEWER_CSS, gmax::viewer::VIEWER_JS] {
+        assert!(!page.contains("https://"), "the page reaches for the network");
+        assert!(!page.contains("src=\"http"), "the page reaches for the network");
+    }
 }
 
 #[test]
@@ -273,11 +287,237 @@ fn a_stalled_video_download_does_not_block_the_page() {
 }
 
 #[test]
-fn the_viewer_caption_is_built_without_inner_html() {
-    // The clip name is a file name, and a file can be named like markup.
-    let html = include_str!("../assets/viewer.html");
-    assert!(!html.contains("el('note').innerHTML"), "the caption is parsed as HTML again");
-    assert!(html.contains("function renderNote("));
+fn the_viewer_page_builds_no_markup_from_strings() {
+    // File names, from the caption to the picker's list, come off the user's
+    // disk, and a file can be named like markup. The page builds every node
+    // itself and fills it with text, so no innerHTML at all.
+    let js = gmax::viewer::VIEWER_JS;
+    assert!(!js.contains("innerHTML"), "the page parses strings as HTML again");
+    assert!(!js.contains("insertAdjacentHTML"));
+    assert!(js.contains("function renderNote("));
     // The frame step follows the video rather than assuming 29.97.
-    assert!(html.contains("FRAME = 1 / info.fps"));
+    assert!(js.contains("FRAME = 1 / info.fps"));
+    // And a switch carries the header the server requires of it.
+    assert!(js.contains(&format!("'{}':'1'", gmax::viewer::SWITCH_HEADER)));
+}
+
+#[test]
+fn a_switch_needs_the_viewers_header_and_its_origin() {
+    use gmax::viewer::switch_allowed;
+    // The page's own requests: the header, and its own origin or none.
+    assert!(switch_allowed(Some("1"), None, 8360));
+    assert!(switch_allowed(Some("1"), Some("http://127.0.0.1:8360"), 8360));
+    assert!(switch_allowed(Some("1"), Some("http://localhost:8360"), 8360));
+    // A plain cross-site POST cannot add the header without a preflight.
+    assert!(!switch_allowed(None, None, 8360));
+    assert!(!switch_allowed(Some("0"), None, 8360));
+    // And anything naming another origin is refused even with it.
+    for origin in ["http://evil.example", "http://127.0.0.1:80", "https://127.0.0.1:8360", "null"] {
+        assert!(!switch_allowed(Some("1"), Some(origin), 8360), "{origin} was accepted");
+    }
+}
+
+#[test]
+fn query_parameters_are_percent_decoded() {
+    use gmax::viewer::query_param;
+    assert_eq!(query_param("dir=a%2Fb%20c&x=1", "dir").as_deref(), Some("a/b c"));
+    assert_eq!(query_param("dir=caf%C3%A9", "dir").as_deref(), Some("café"));
+    assert_eq!(query_param("s=3", "s").as_deref(), Some("3"));
+    assert_eq!(query_param("dir", "dir").as_deref(), Some(""));
+    assert_eq!(query_param("", "dir"), None);
+    // A stray or truncated escape is kept as written, never a panic.
+    assert_eq!(query_param("d=100%", "d").as_deref(), Some("100%"));
+    assert_eq!(query_param("d=%zz%e", "d").as_deref(), Some("%zz%e"));
+    assert_eq!(query_param("d=é%", "d").as_deref(), Some("é%"));
+}
+
+/// A scratch folder, removed when the test ends.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("gmax-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_picker_cannot_leave_its_root() {
+    let scratch = Scratch::new("viewer-root");
+    let root = scratch.0.join("rides");
+    std::fs::create_dir_all(root.join("day one")).unwrap();
+    std::fs::write(root.join("day one/a.mp4"), b"x").unwrap();
+    std::fs::write(root.join("day one/a.telemetry.csv"), b"x").unwrap();
+    std::fs::write(root.join("b_equirect.mp4"), b"x").unwrap();
+    std::fs::write(root.join("notes.txt"), b"x").unwrap();
+    std::fs::write(root.join(".hidden.mp4"), b"x").unwrap();
+    std::fs::write(scratch.0.join("outside.mp4"), b"x").unwrap();
+
+    let r = gmax::viewer::files::Root::new(&root).unwrap();
+    assert!(r.resolve("day one/a.mp4").is_some());
+    assert!(r.resolve("").is_some(), "the root itself");
+    for escape in ["../outside.mp4", "day one/../../outside.mp4", "/etc/passwd", "..", "missing.mp4"] {
+        assert!(r.resolve(escape).is_none(), "{escape} resolved");
+    }
+    #[cfg(unix)]
+    {
+        // A link inside that leads outside is followed and then refused.
+        std::os::unix::fs::symlink(scratch.0.join("outside.mp4"), root.join("link.mp4")).unwrap();
+        assert!(r.resolve("link.mp4").is_none(), "a symlink led out of the root");
+    }
+
+    let top = r.list("").unwrap();
+    assert_eq!(top["path"], "");
+    assert!(top["parent"].is_null());
+    assert_eq!(top["folders"][0]["path"], "day one");
+    let names: Vec<&str> = top["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    // Videos only, no dotfiles; the escaping link is listed by name but
+    // cannot be opened, which `resolve` already refuses.
+    assert!(names.contains(&"b_equirect.mp4"), "{names:?}");
+    assert!(!names.contains(&"notes.txt") && !names.contains(&".hidden.mp4"), "{names:?}");
+
+    let sub = r.list("day one").unwrap();
+    assert_eq!(sub["parent"], "");
+    assert_eq!(sub["videos"][0]["path"], "day one/a.mp4");
+    assert_eq!(sub["videos"][0]["telemetryCsv"], true);
+    assert!(r.list("..").is_none());
+    assert!(r.list("day one/a.mp4").is_none(), "a file is not a folder");
+}
+
+/// Send one raw request with an optional body, returning the whole response.
+fn send(port: u16, method: &str, path: &str, headers: &str, body: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
+    write!(
+        s,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .ok()?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).ok()?;
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn body_of(response: &str) -> &str {
+    response.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")
+}
+
+#[test]
+fn the_page_can_switch_videos_without_a_restart() {
+    let scratch = Scratch::new("viewer-switch");
+    let dir = &scratch.0;
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let csv = "time_s,utc,lean_deg\n0.000,2026-09-08T11:06:47.103Z,1.0\n0.033,2026-09-08T11:06:47.136Z,2.0\n";
+    for v in ["first.mp4", "sub/second.mp4"] {
+        std::fs::write(dir.join(v), vec![7u8; 4096]).unwrap();
+        std::fs::write(dir.join(v.replace(".mp4", ".telemetry.csv")), csv).unwrap();
+    }
+    std::fs::write(dir.join("broken.mp4"), b"not a video").unwrap();
+    std::fs::write(scratch.0.parent().unwrap().join(format!("gmax-outside-{}.mp4", std::process::id())), b"x").ok();
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // No video: the page opens on the picker.
+    let _viewer = Viewer(
+        std::process::Command::new(binary())
+            .args(["viewer", "--root", dir.to_str().unwrap(), "--no-open", "--port", &port.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("run gmax viewer"),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let info = loop {
+        if let Some(r) = send(port, "GET", "/info.json", "", "") {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "the viewer never came up");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let v: serde_json::Value = serde_json::from_str(body_of(&info)).unwrap();
+    assert!(v["session"].is_null(), "{v}");
+    assert_eq!(v["browse"], true);
+    assert!(send(port, "GET", "/telemetry.json", "", "").unwrap().starts_with("HTTP/1.1 404"));
+    assert!(send(port, "GET", "/video", "", "").unwrap().starts_with("HTTP/1.1 404"));
+
+    // The page and its assets.
+    for (path, kind) in [("/", "text/html"), ("/viewer.css", "text/css"), ("/viewer.js", "text/javascript")] {
+        let r = send(port, "GET", path, "", "").unwrap();
+        assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
+        assert!(r.contains(&format!("Content-Type: {kind}")), "{path}: {r}");
+    }
+
+    // The listing, of the root and of a subfolder by an encoded name.
+    let list = send(port, "GET", "/api/files?dir=", "", "").unwrap();
+    let l: serde_json::Value = serde_json::from_str(body_of(&list)).unwrap();
+    assert_eq!(l["folders"][0]["path"], "sub");
+    assert!(send(port, "GET", "/api/files?dir=sub", "", "").unwrap().contains("second.mp4"));
+    assert!(send(port, "GET", "/api/files?dir=..", "", "").unwrap().starts_with("HTTP/1.1 404"));
+    assert!(send(port, "GET", "/api/files?dir=%2E%2E", "", "").unwrap().starts_with("HTTP/1.1 404"));
+
+    let open = |headers: &str, path: &str| {
+        send(port, "POST", "/api/open", headers, &format!("{{\"path\":{}}}", serde_json::json!(path)))
+            .unwrap()
+    };
+    let marker = format!("{}: 1\r\n", gmax::viewer::SWITCH_HEADER);
+
+    // Refused: no header, a foreign origin, a path outside, a broken file.
+    assert!(open("", "first.mp4").starts_with("HTTP/1.1 403"));
+    assert!(open(&format!("{marker}Origin: http://evil.example\r\n"), "first.mp4").starts_with("HTTP/1.1 403"));
+    let outside = format!("../gmax-outside-{}.mp4", std::process::id());
+    assert!(open(&marker, &outside).starts_with("HTTP/1.1 404"));
+    assert!(open(&marker, "nothing.mp4").starts_with("HTTP/1.1 404"));
+    let broken = open(&marker, "broken.mp4");
+    assert!(broken.starts_with("HTTP/1.1 422"), "{broken}");
+    assert!(body_of(&broken).contains("error"), "{broken}");
+    assert!(serde_json::from_str::<serde_json::Value>(body_of(&send(port, "GET", "/info.json", "", "").unwrap()))
+        .unwrap()["session"]
+        .is_null(), "a failed load must not replace what was loaded");
+
+    // Accepted, from the page's own origin.
+    let first = open(&format!("{marker}Origin: http://127.0.0.1:{port}\r\n"), "first.mp4");
+    assert!(first.starts_with("HTTP/1.1 200"), "{first}");
+    let a: serde_json::Value = serde_json::from_str(body_of(&first)).unwrap();
+    assert_eq!(a["path"], "first.mp4");
+    assert_eq!(a["telemetry"], "first.telemetry.csv");
+    let t = send(port, "GET", "/telemetry.json", "", "").unwrap();
+    assert!(t.starts_with("HTTP/1.1 200") && body_of(&t).contains("\"video\":\"first.mp4\""), "{t}");
+    // This CSV has no positions, so no moments, and the page is told why
+    // rather than the load failing.
+    let m: serde_json::Value =
+        serde_json::from_str(body_of(&send(port, "GET", "/moments.json", "", "").unwrap())).unwrap();
+    assert!(m["error"].is_string(), "{m}");
+
+    // Then another, in a subfolder.
+    let second = open(&marker, "sub/second.mp4");
+    let b: serde_json::Value = serde_json::from_str(body_of(&second)).unwrap();
+    assert_eq!(b["path"], "sub/second.mp4");
+    assert_ne!(a["session"], b["session"]);
+
+    // A range asked for on behalf of the replaced video is refused, and one
+    // for the current video is served.
+    let stale = format!("/video?s={}", a["session"]);
+    assert!(send(port, "GET", &stale, "Range: bytes=0-9\r\n", "").unwrap().starts_with("HTTP/1.1 409"));
+    let fresh = format!("/video?s={}", b["session"]);
+    assert!(send(port, "GET", &fresh, "Range: bytes=0-9\r\n", "").unwrap().starts_with("HTTP/1.1 206"));
+    let _ = std::fs::remove_file(scratch.0.parent().unwrap().join(format!("gmax-outside-{}.mp4", std::process::id())));
 }
