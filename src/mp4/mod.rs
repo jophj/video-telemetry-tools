@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 
 use crate::fourcc::FourCc;
 
+mod restore;
+pub use restore::{restore_gopro_metadata, Restored};
+
 /// Difference between the ISO-BMFF epoch (1904-01-01) and the Unix epoch.
 const EPOCH_OFFSET_1904: i64 = 2_082_844_800;
 
