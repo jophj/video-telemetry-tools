@@ -292,6 +292,15 @@ fn cmd_clips(args: &gmax::cli::ClipsArgs, quiet: bool) -> Result<()> {
         );
         ff.run(&cmd)
             .with_context(|| format!("cutting {}", path.display()))?;
+        // The stream copy drops the camera's udta, and GoPro Player needs it to
+        // show a .360 as 360 rather than as flat lens strips.
+        if let Err(e) = gmax::mp4::restore_gopro_metadata(&args.input, &path) {
+            eprintln!(
+                "gmax: warning: could not copy the camera metadata into {}, so GoPro \
+                 Player will show it as a flat video: {e:#}",
+                path.display()
+            );
+        }
         if !quiet {
             println!("wrote {}", path.display());
         }
