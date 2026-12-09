@@ -29,6 +29,9 @@ pub struct Loaded {
     /// load.
     pub moments_json: String,
     pub fps: Option<f64>,
+    /// For a raw `.360`, what the page needs to decode and stitch both lens
+    /// tracks itself (see [`super::lenses`]); `None` for any other video.
+    pub lenses_json: Option<String>,
 }
 
 /// Load a video and its telemetry.
@@ -84,7 +87,27 @@ pub fn load(
         telemetry_source: source.file_name().map(|s| s.to_string_lossy().to_string()),
         moments_json: moments_json(rendered.samples, opts.top),
         fps: frame_rate(video),
+        lenses_json: lenses_json(video),
     })
+}
+
+/// The lens description of a raw `.360`, or `None` for any other video.
+///
+/// A `.360` that cannot be stitched in the page is still served: the page
+/// then says it cannot show it and how to stitch it, and the reason is here
+/// on stderr.
+fn lenses_json(video: &Path) -> Option<String> {
+    match super::lenses::describe(video) {
+        Ok(Some(v)) => {
+            eprintln!("gmax: raw .360, so the page stitches its two lenses itself");
+            Some(v.to_string())
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("gmax: this .360 cannot be stitched in the page: {e:#}");
+            None
+        }
+    }
 }
 
 /// The telemetry CSV that sits beside a video, if there is one.

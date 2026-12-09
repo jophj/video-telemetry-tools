@@ -104,6 +104,26 @@ pub struct Track {
     pub samples: Vec<Sample>,
     /// The `edts/elst` edit list, empty when the track has none.
     pub edits: Vec<Edit>,
+    /// Zero-based indices of the sync samples (keyframes) from `stss`, or
+    /// `None` when the track has no `stss`, which makes every sample a sync
+    /// sample.
+    pub sync_samples: Option<Vec<u32>>,
+    /// True when `ctts` shifts any sample's presentation time off its decode
+    /// time, which is what B-frames need. [`Sample::dts`] is then not the
+    /// presentation order.
+    pub reordered: bool,
+    /// The decoder configuration record of a visual sample entry (`hvcC`,
+    /// `avcC`), which a decoder needs before the first sample.
+    pub decoder_config: Option<DecoderConfig>,
+}
+
+/// A codec's configuration record, as stored inside its sample entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoderConfig {
+    /// The record's box type: `hvcC` or `avcC`.
+    pub kind: FourCc,
+    /// The record's body, without the box header.
+    pub body: Vec<u8>,
 }
 
 /// One `elst` entry: a span of the movie timeline and where in the media it
@@ -142,6 +162,14 @@ impl Track {
             return None;
         }
         Some(total as f64 / self.timescale as f64 / self.samples.len() as f64)
+    }
+
+    /// Whether a sample, by zero-based index, can be decoded on its own.
+    pub fn is_sync(&self, index: usize) -> bool {
+        match &self.sync_samples {
+            None => true,
+            Some(sync) => sync.binary_search(&(index as u32)).is_ok(),
+        }
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -471,6 +499,12 @@ fn parse_trak(trak: &[u8], file_len: u64, warnings: &mut Vec<String>) -> Result<
     };
     let tables = SampleTables::parse(stbl, &mut format, file_len, warnings)?;
     let samples = tables.build(id)?;
+    let SampleTables {
+        sync_samples,
+        reordered,
+        decoder_config,
+        ..
+    } = tables;
 
     Ok(Some(Track {
         id,
@@ -482,6 +516,9 @@ fn parse_trak(trak: &[u8], file_len: u64, warnings: &mut Vec<String>) -> Result<
         height,
         samples,
         edits,
+        sync_samples,
+        reordered,
+        decoder_config,
     }))
 }
 
@@ -497,6 +534,11 @@ struct SampleTables {
     sample_to_chunk: Vec<(u32, u32)>,
     /// Chunk offsets from either `stco` or `co64`.
     chunk_offsets: Vec<u64>,
+    /// Zero-based sync sample indices from `stss`.
+    sync_samples: Option<Vec<u32>>,
+    /// Whether `ctts` holds any non-zero offset.
+    reordered: bool,
+    decoder_config: Option<DecoderConfig>,
 }
 
 impl SampleTables {
@@ -513,6 +555,32 @@ impl SampleTables {
                     // version/flags(4) + entry_count(4), then size(4) + format(4).
                     if body.len() >= 16 {
                         *format = FourCc::from_slice(&body[12..16]);
+                    }
+                    t.decoder_config = visual_decoder_config(body, warnings);
+                }
+                b"stss" => {
+                    let mut r = Reader::new(body, "stss");
+                    r.skip(4)?;
+                    let n = r.count(4)?;
+                    let mut sync = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        // stss numbers samples from 1; 0 is not a sample.
+                        if let Some(i) = r.u32()?.checked_sub(1) {
+                            sync.push(i);
+                        }
+                    }
+                    sync.sort_unstable();
+                    t.sync_samples = Some(sync);
+                }
+                b"ctts" => {
+                    let mut r = Reader::new(body, "ctts");
+                    r.skip(4)?;
+                    let n = r.count(8)?;
+                    for _ in 0..n {
+                        let _count = r.u32()?;
+                        if r.u32()? != 0 {
+                            t.reordered = true;
+                        }
                     }
                 }
                 b"stts" => {
@@ -728,6 +796,29 @@ impl SampleTables {
 
         Ok(samples)
     }
+}
+
+/// The `hvcC` or `avcC` record inside the first entry of an `stsd`, if that
+/// entry is a visual sample entry for HEVC or AVC.
+///
+/// A visual sample entry is the 8-byte box header, 8 bytes of
+/// `SampleEntry` and 70 of `VisualSampleEntry` before its child boxes.
+fn visual_decoder_config(stsd: &[u8], warnings: &mut Vec<String>) -> Option<DecoderConfig> {
+    const CHILDREN: usize = 8 + 8 + 70;
+    let entry = stsd.get(8..)?;
+    let size = u32::from_be_bytes(entry.get(..4)?.try_into().ok()?) as usize;
+    let format = entry.get(4..8)?;
+    if !matches!(format, b"hvc1" | b"hev1" | b"avc1" | b"avc3") {
+        return None;
+    }
+    let entry = entry.get(..size.min(entry.len()))?;
+    children(entry.get(CHILDREN..)?, "visual sample entry", warnings)
+        .into_iter()
+        .find(|(kind, _)| matches!(kind.as_bytes(), b"hvcC" | b"avcC"))
+        .map(|(kind, body)| DecoderConfig {
+            kind,
+            body: body.to_vec(),
+        })
 }
 
 // ---------------------------------------------------------------- box walking

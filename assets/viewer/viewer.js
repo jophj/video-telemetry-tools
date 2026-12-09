@@ -3,8 +3,9 @@
 /* =====================================================================
    gmax viewer.
 
-   One page, served by `gmax viewer`, that plays a stitched 360 video with
-   the ride's telemetry over it. The server holds one video at a time and
+   One page, served by `gmax viewer`, that plays a 360 video -- a stitched
+   equirectangular file, or the camera's raw .360, whose two lenses it
+   decodes and stitches itself -- with the ride's telemetry over it. The server holds one video at a time and
    can be told to load another (the picker), so everything that depends on
    the video is (re)built in loadSession() rather than at boot.
 
@@ -59,14 +60,15 @@ const VERT = `
 attribute vec2 p;
 void main(){ gl_Position = vec4(p, 0.0, 1.0); }`;
 
-const FRAG = `
+/* The view ray, shared by both programs: each fragment's direction in the
+   world, as equirectangular uv with v = 0 at the zenith. */
+const VIEW_UV = `
 precision highp float;
-uniform sampler2D tex;
 uniform vec2  res;
 uniform mat3  cam;      // yaw/pitch rotation, camera -> world
 uniform float tanHalf;  // tan(vertical fov / 2)
-const float PI = 3.14159265359;
-void main(){
+const float PI = 3.14159265358979;
+vec2 viewUV(){
   vec2 ndc = (gl_FragCoord.xy / res) * 2.0 - 1.0;
   float aspect = res.x / res.y;
   // yaw=pitch=0 looks down -Z, which maps to the centre of the equirect.
@@ -74,21 +76,97 @@ void main(){
   vec3 w = cam * d;
   float lon = atan(w.x, -w.z);
   float lat = asin(clamp(w.y, -1.0, 1.0));
-  vec2 uv = vec2(lon / (2.0 * PI) + 0.5, 0.5 - lat / PI);
-  gl_FragColor = texture2D(tex, uv);
+  return vec2(lon / (2.0 * PI) + 0.5, 0.5 - lat / PI);
 }`;
+
+/* A stitched video: sample the equirectangular frame. */
+const FRAG = VIEW_UV + `
+uniform sampler2D tex;
+void main(){ gl_FragColor = texture2D(tex, viewUV()); }`;
+
+/* A raw .360: stitch its two lens strips here, per pixel, exactly as
+   `gmax convert` does it in ffmpeg.
+
+   eacCoord() is src/render/gpu.rs's port of v360 -- equirect to direction,
+   the levelling rotation, direction to cube face, and the equi-angular
+   placement in ffmpeg's 3x2 atlas, two-pixel pad included -- so the levelling
+   and the geometry are the ones `convert --level` renders.
+
+   atlasSample() then undoes filter_graph()'s crops instead of building the
+   atlas: strip 0 holds left, front, right and strip 1 down, back, up; each
+   outer face is stored split, with a band of duplicated angle at the fisheye
+   seam that is cross-faded with the same weights as the blend filter. */
+const FRAG_LENS = VIEW_UV + `
+uniform sampler2D lens0, lens1;
+uniform vec4  Q;      // levelling rotation, v360's quaternion
+uniform vec4  geo;    // face, overlap, segment, panel, in strip pixels
+uniform float stripW; // strip width
+vec4 qmul(vec4 a, vec4 b){
+  return vec4(a.x*b.x - a.y*b.y - a.z*b.z - a.w*b.w,
+              a.y*b.x + a.x*b.y + a.z*b.w - a.w*b.z,
+              a.z*b.x + a.x*b.z + a.w*b.y - a.y*b.w,
+              a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y);
+}
+vec2 eacCoord(vec2 pos){
+  vec2 atlas = vec2(3.0, 2.0) * geo.x;
+  vec2 pad = 2.0 / atlas;
+  float phi = (2.0 * pos.x - 1.0) * PI;
+  float theta = (2.0 * pos.y - 1.0) * PI * 0.5;
+  vec3 v = normalize(vec3(cos(theta) * sin(phi), sin(theta), cos(theta) * cos(phi)));
+  vec4 qc = vec4(Q.x, -Q.yzw);
+  v = normalize(qmul(qmul(Q, vec4(0.0, v)), qc).yzw);
+  // Directions: 0 right, 1 left, 2 up, 3 down, 4 front, 5 back.
+  float ph = atan(v.x, v.z), th = asin(clamp(v.y, -1.0, 1.0)), pn, dir;
+  if (ph >= -PI / 4.0 && ph < PI / 4.0) { dir = 4.0; pn = ph; }
+  else if (ph >= -(PI / 2.0 + PI / 4.0) && ph < -PI / 4.0) { dir = 1.0; pn = ph + PI / 2.0; }
+  else if (ph >= PI / 4.0 && ph < PI / 2.0 + PI / 4.0) { dir = 0.0; pn = ph - PI / 2.0; }
+  else { dir = 5.0; pn = ph + (ph > 0.0 ? -PI : PI); }
+  float limit = atan(cos(pn));
+  if (th > limit) dir = 3.0; else if (th < -limit) dir = 2.0;
+  // Face coordinates, then the atlas order: left, front, right; down, back, up.
+  float uf, vf, face, t;
+  if (dir == 0.0)      { uf = -v.z / v.x; vf =  v.y / v.x; face = 2.0; }
+  else if (dir == 1.0) { uf = -v.z / v.x; vf = -v.y / v.x; face = 0.0; }
+  else if (dir == 2.0) { uf = -v.x / v.y; vf = -v.z / v.y; face = 5.0; }
+  else if (dir == 3.0) { uf =  v.x / v.y; vf = -v.z / v.y; face = 3.0; }
+  else if (dir == 4.0) { uf =  v.x / v.z; vf =  v.y / v.z; face = 1.0; }
+  else                 { uf =  v.x / v.z; vf = -v.y / v.z; face = 4.0; }
+  // The back face is turned 90 degrees, down and up 270.
+  if (face == 4.0) { t = uf; uf = -vf; vf = t; }
+  else if (face == 3.0 || face == 5.0) { t = -uf; uf = vf; vf = t; }
+  uf = 2.0 / PI * atan(uf) + 0.5;
+  vf = 2.0 / PI * atan(vf) + 0.5;
+  float col = mod(face, 3.0), row = floor(face / 3.0);
+  uf = (uf + col) * (1.0 - 2.0 * pad.x) / 3.0 + pad.x;
+  vf = vf * (0.5 - 2.0 * pad.y) + pad.y + 0.5 * row;
+  return vec2(uf, vf) * atlas;          // atlas pixels
+}
+vec4 strip(float row, float x, float y){
+  vec2 uv = vec2(x / stripW, y / geo.x);
+  return row < 0.5 ? texture2D(lens0, uv) : texture2D(lens1, uv);
+}
+vec4 atlasSample(vec2 a){
+  float face = geo.x, ovl = geo.y, seg = geo.z, panel = geo.w;
+  float row = a.y < face ? 0.0 : 1.0;
+  float col = clamp(floor(a.x / face), 0.0, 2.0);
+  float u = a.x - col * face, v = a.y - row * face;
+  if (col == 1.0) return strip(row, 2.0 * panel + u, v);       // middle face, whole
+  float base = col == 0.0 ? 0.0 : 2.0 * panel + face;          // a split face
+  if (u < seg) return strip(row, base + u, v);
+  if (u >= seg + ovl) return strip(row, base + u + ovl, v);
+  return mix(strip(row, base + u, v), strip(row, base + u + ovl, v), (u - seg) / ovl);
+}
+void main(){ gl_FragColor = atlasSample(eacCoord(viewUV())); }`;
 
 const cvs = el('gl');
 const vid = el('vid');
 const msg = el('msg');
 
-let gl, prog, tex, uRes, uCam, uTan, texReady = false;
+let gl, progEq, progLens, tex, texReady = false;
+const lensTex = [];
 
-function initGL(){
-  const opts = {antialias:false, depth:false, alpha:false,
-                preserveDrawingBuffer:false};
-  gl = cvs.getContext('webgl2', opts) || cvs.getContext('webgl', opts);
-  if(!gl) return false;
+/* One program, with the uniforms every program has looked up. */
+function program(frag, extra){
   const mk = (type, src) => {
     const s = gl.createShader(type);
     gl.shaderSource(s, src); gl.compileShader(s);
@@ -96,24 +174,22 @@ function initGL(){
       throw new Error(gl.getShaderInfoLog(s));
     return s;
   };
-  prog = gl.createProgram();
+  const prog = gl.createProgram();
   gl.attachShader(prog, mk(gl.VERTEX_SHADER, VERT));
-  gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, FRAG));
+  gl.attachShader(prog, mk(gl.FRAGMENT_SHADER, frag));
+  // Both programs share the one quad buffer, so pin its attribute.
+  gl.bindAttribLocation(prog, 0, 'p');
   gl.linkProgram(prog);
   if(!gl.getProgramParameter(prog, gl.LINK_STATUS))
     throw new Error(gl.getProgramInfoLog(prog));
-  gl.useProgram(prog);
+  const u = {prog};
+  for(const n of ['res', 'cam', 'tanHalf', ...extra]) u[n] = gl.getUniformLocation(prog, n);
+  return u;
+}
 
-  const buf = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-  gl.bufferData(gl.ARRAY_BUFFER,
-                new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
-  const loc = gl.getAttribLocation(prog, 'p');
-  gl.enableVertexAttribArray(loc);
-  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
-
-  tex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, tex);
+function texture(){
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
   // A 2560x1280 frame is not power-of-two, and WebGL1 renders NPOT textures
   // black unless both axes clamp and filtering is mipmap-free.  uv never
   // leaves [0,1] here, so clamping costs only a hairline seam at the rear.
@@ -121,11 +197,31 @@ function initGL(){
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+}
 
-  uRes = gl.getUniformLocation(prog, 'res');
-  uCam = gl.getUniformLocation(prog, 'cam');
-  uTan = gl.getUniformLocation(prog, 'tanHalf');
-  gl.uniform1i(gl.getUniformLocation(prog, 'tex'), 0);
+function initGL(){
+  const opts = {antialias:false, depth:false, alpha:false,
+                preserveDrawingBuffer:false};
+  gl = cvs.getContext('webgl2', opts) || cvs.getContext('webgl', opts);
+  if(!gl) return false;
+  progEq = program(FRAG, ['tex']);
+  progLens = program(FRAG_LENS, ['lens0', 'lens1', 'Q', 'geo', 'stripW']);
+  gl.useProgram(progEq.prog);
+  gl.uniform1i(progEq.tex, 0);
+  gl.useProgram(progLens.prog);
+  gl.uniform1i(progLens.lens0, 0);
+  gl.uniform1i(progLens.lens1, 1);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER,
+                new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  tex = texture();
+  lensTex.push(texture(), texture());
   return true;
 }
 
@@ -172,25 +268,268 @@ function fitCanvas(c){
    previous one's picture on screen under its name. */
 function clearFrame(){
   if(!gl) return;
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE,
-                new Uint8Array([0, 0, 0]));
+  for(const t of [tex, ...lensTex]){
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE,
+                  new Uint8Array([0, 0, 0]));
+  }
 }
 
 function draw(){
   if(!gl) return;
   fitCanvas(cvs);
   gl.viewport(0, 0, cvs.width, cvs.height);
-  if(texReady){
+  const p = LENS.on ? progLens : progEq;
+  gl.useProgram(p.prog);
+  if(LENS.on){
+    // A decoder that has failed throws on its next decode; that must end
+    // the raw playback with a message, not the render loop.
+    try{ lensUpdate(); }catch(err){ lensFail(err.message); }
+    lensTex.forEach((t, k) => {
+      gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, t);
+    });
+    gl.activeTexture(gl.TEXTURE0);
+  }else{
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    try{
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, vid);
-    }catch(e){ /* frame not decodable yet */ }
+    if(texReady){
+      try{
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, vid);
+      }catch(e){ /* frame not decodable yet */ }
+    }
   }
-  gl.uniform2f(uRes, cvs.width, cvs.height);
-  gl.uniformMatrix3fv(uCam, false, camMatrix(renderRoll()));
-  gl.uniform1f(uTan, Math.tan(view.fov * Math.PI / 360));
+  gl.uniform2f(p.res, cvs.width, cvs.height);
+  gl.uniformMatrix3fv(p.cam, false, camMatrix(renderRoll()));
+  gl.uniform1f(p.tanHalf, Math.tan(view.fov * Math.PI / 360));
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+}
+
+/* =====================================================================
+   Raw .360 playback.
+
+   A <video> element plays only a file's first video track, and a .360 keeps
+   half the sphere in each of two. So for a .360 both lens tracks are
+   decoded here with WebCodecs, in lockstep, and stitched by FRAG_LENS.  The
+   <video> element still plays the same file, muted or not: it is the clock
+   and the sound, and every control -- play, seek, frame step, rate -- keeps
+   driving it exactly as for a stitched video.  Each animation frame shows
+   the pair of decoded frames for vid.currentTime.
+
+   Sample bytes come through the ordinary /video route, one keyframe group
+   (GOP) at a time: the camera interleaves the two lenses frame by frame, so
+   one span of the file holds both lenses' GOP.  The sample table and the
+   decoder setup come from /lenses.json.
+
+   A chunk's timestamp is its sample index, not a time: decoded frames come
+   back carrying it, and pairing the two lenses is then exact.
+   ===================================================================== */
+const LENS_AHEAD = 8;        // frames decoded past the one on screen
+const LENS_HELD = 12;        // decoded frames held per lens, at most
+const LENS_QUEUE = 4;        // chunks queued in a decoder, at most
+const LENS_GOPS = 5;         // fetched GOP spans kept
+const RANGE_MAX = 1 << 20;   // the server answers at most 1 MiB per range
+
+let LENS = {on:false};
+
+const hexBytes = s => Uint8Array.from(s.match(/../g) || [], b => parseInt(b, 16));
+
+/* Last index i with a[i] <= x, or -1. */
+function atOrBefore(a, x){
+  let lo = 0, hi = a.length;
+  while(lo < hi){ const m = (lo + hi) >> 1; if(a[m] <= x) lo = m + 1; else hi = m; }
+  return lo - 1;
+}
+
+function lensConfig(m){
+  return {codec: m.codec, description: hexBytes(m.description),
+          codedWidth: m.width, codedHeight: m.height, optimizeForLatency: true};
+}
+
+/* Fetch lenses.json and decide whether this browser can stitch it.  Returns
+   null when it can, and why not otherwise.  Nothing is installed once
+   another video has been picked meanwhile (`token` is no longer current):
+   that load owns LENS now. */
+async function lensStart(token){
+  let m;
+  try{
+    const r = await fetch('lenses.json');
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    m = await r.json();
+  }catch(err){ return 'could not read lenses.json: ' + err.message; }
+  if(typeof VideoDecoder === 'undefined')
+    return 'this browser has no WebCodecs, which decoding the two lenses needs';
+  try{
+    const r = await VideoDecoder.isConfigSupported(lensConfig(m));
+    if(!r.supported)
+      return `this browser cannot decode ${m.codec} at ${m.width}x${m.height}`;
+  }catch(err){ return err.message; }
+  if(token !== loadToken) return 'another video was picked';
+
+  const n = m.times.length;
+  const pts = new Float64Array(n);
+  for(let i = 0; i < n; i++) pts[i] = m.times[i] / m.timescale + m.start;
+  LENS = {
+    on: true, meta: m, n, pts, keys: Uint32Array.from(m.keys),
+    session: INFO.session, gops: new Map(), dec: [null, null],
+    held: [new Map(), new Map()], out: [-1, -1],
+    cursor: 0, from: 0, want: 0, shown: -1, flushed: false, failed: null, errors: 0,
+  };
+  gl.useProgram(progLens.prog);
+  const q = m.rotation ? m.rotation.quaternion : [1, 0, 0, 0];
+  gl.uniform4f(progLens.Q, q[0], q[1], q[2], q[3]);
+  const g = m.geometry;
+  gl.uniform4f(progLens.geo, g.face, g.overlap, g.segment, g.panel);
+  gl.uniform1f(progLens.stripW, m.width);
+  lensRestart(0);
+  return null;
+}
+
+function lensStop(){
+  if(!LENS.on) return;
+  for(const d of LENS.dec) if(d && d.state !== 'closed') d.close();
+  for(const h of LENS.held) for(const f of h.values()) f.close();
+  LENS = {on:false};
+}
+
+function lensFail(why){
+  if(!LENS.on || LENS.failed) return;
+  LENS.failed = why;
+  msg.classList.remove('hide');
+  msg.textContent = 'Could not decode this .360\'s lenses: ' + why + '\n\n' +
+    'Stitch it instead:\n\n  gmax convert ' + shellWord(INFO.video || 'VIDEO.360') +
+    ' --level\n\nand open the _equirect.mp4 it writes.';
+}
+
+/* Start decoding afresh at keyframe index k: new decoders, nothing held.
+   The texture keeps showing the last frame until the new one is ready. */
+function lensRestart(k){
+  const L = LENS;
+  for(const d of L.dec) if(d && d.state !== 'closed') d.close();
+  for(const h of L.held){ for(const f of h.values()) f.close(); h.clear(); }
+  L.dec = [0, 1].map(lens => {
+    const d = new VideoDecoder({
+      output: f => lensOutput(L, lens, f),
+      error: e => { if(LENS === L) lensFail(e.message); },
+    });
+    d.configure(lensConfig(L.meta));
+    return d;
+  });
+  L.out = [-1, -1];
+  L.cursor = L.from = k;
+  L.shown = -1;
+  L.flushed = false;
+}
+
+function lensOutput(L, lens, f){
+  const i = f.timestamp;
+  L.out[lens] = Math.max(L.out[lens], i);
+  // Frames before the one wanted are only the run-up from a keyframe; a
+  // hardware decoder stalls if they are held, so they go at once.
+  if(LENS !== L || i < L.want || L.held[lens].has(i)){ f.close(); return; }
+  L.held[lens].set(i, f);
+}
+
+/* Index of the GOP holding sample i. */
+const gopOf = i => atOrBefore(LENS.keys, i);
+
+/* The span of the file holding GOP g of both lenses, fetched once. */
+function gopSpan(g){
+  const L = LENS;
+  if(g < 0 || g >= L.keys.length) return null;
+  let e = L.gops.get(g);
+  if(e && e.err && performance.now() > e.retry){ L.gops.delete(g); e = null; }
+  if(!e){
+    const a = L.keys[g], b = g + 1 < L.keys.length ? L.keys[g + 1] : L.n;
+    let lo = Infinity, hi = 0;
+    for(const t of L.meta.tracks) for(let i = a; i < b; i++){
+      lo = Math.min(lo, t.offsets[i]); hi = Math.max(hi, t.offsets[i] + t.sizes[i]);
+    }
+    e = {lo, buf: null, err: null};
+    fetchSpan(L, lo, hi).then(buf => { e.buf = buf; },
+      err => { e.err = err; e.retry = performance.now() + 1000;
+               if(LENS === L && ++L.errors > 5) lensFail(err.message); });
+    L.gops.set(g, e);
+    if(L.gops.size > LENS_GOPS){
+      // Forget the span furthest from where playback is.
+      const here = gopOf(L.want);
+      let far = null;
+      for(const k of L.gops.keys()) if(far === null || Math.abs(k - here) > Math.abs(far - here)) far = k;
+      L.gops.delete(far);
+    }
+  }
+  return e;
+}
+
+async function fetchSpan(L, lo, hi){
+  const buf = new Uint8Array(hi - lo);
+  const url = 'video?s=' + encodeURIComponent(L.session);
+  const parts = [];
+  for(let a = lo; a < hi; a += RANGE_MAX){
+    const b = Math.min(hi, a + RANGE_MAX);
+    parts.push(fetch(url, {headers: {Range: `bytes=${a}-${b - 1}`}}).then(async r => {
+      if(r.status !== 206) throw new Error('HTTP ' + r.status + ' for a range of the video');
+      const got = new Uint8Array(await r.arrayBuffer());
+      if(got.length !== b - a) throw new Error('short range read');
+      buf.set(got, a - lo);
+    }));
+  }
+  await Promise.all(parts);
+  L.errors = 0;
+  return buf;
+}
+
+/* Called every animation frame: show the pair for vid.currentTime, and keep
+   both decoders fed a few frames ahead of it. */
+function lensUpdate(){
+  const L = LENS;
+  if(!L.on || L.failed) return;
+  const j = Math.max(0, atOrBefore(L.pts, (vid.currentTime || 0) + 1e-4));
+  L.want = j;
+  const key = L.keys[Math.max(0, gopOf(j))];
+  const both = i => L.held[0].has(i) && L.held[1].has(i);
+  const done = Math.min(L.out[0], L.out[1]);
+  // Restart from j's keyframe when j is behind where decoding began, when it
+  // has been decoded and let go (a step back), or when it lies past a
+  // keyframe that has not been reached (a seek ahead, or playback outrunning
+  // the decoder): decoding on from here would be slower or impossible.
+  if(j < L.from || (j !== L.shown && j <= done && !both(j)) || key > L.cursor) lensRestart(key);
+
+  // The newest frame at or before j that both lenses have.
+  let d = -1;
+  for(const i of L.held[0].keys()) if(i <= j && i > d && L.held[1].has(i)) d = i;
+  if(d > L.shown){
+    L.held.forEach((h, k) => {
+      gl.activeTexture(gl.TEXTURE0 + k);
+      gl.bindTexture(gl.TEXTURE_2D, lensTex[k]);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, h.get(d));
+    });
+    L.shown = d;
+    if(!vid.error) msg.classList.add('hide');
+  }
+  for(const h of L.held) for(const [i, f] of h) if(i <= Math.max(d, j - 1)){ f.close(); h.delete(i); }
+
+  // Feed both decoders the same sample, in order.
+  while(L.cursor < L.n && L.cursor <= j + LENS_AHEAD &&
+        L.held[0].size < LENS_HELD && L.held[1].size < LENS_HELD &&
+        L.dec[0].decodeQueueSize < LENS_QUEUE && L.dec[1].decodeQueueSize < LENS_QUEUE){
+    const i = L.cursor, span = gopSpan(gopOf(i));
+    if(!span.buf) break;
+    const type = i === L.keys[gopOf(i)] ? 'key' : 'delta';
+    L.meta.tracks.forEach((t, k) => {
+      const at = t.offsets[i] - span.lo;
+      L.dec[k].decode(new EncodedVideoChunk({
+        type, timestamp: i, data: span.buf.subarray(at, at + t.sizes[i])}));
+    });
+    L.cursor++;
+  }
+  // The last frames of a file only come out of a decoder when it is flushed.
+  if(L.cursor >= L.n && !L.flushed){
+    L.flushed = true;
+    for(const d of L.dec) d.flush().catch(() => {});
+  }
+  // Have the next two GOPs on hand before playback reaches them.
+  const g = gopOf(Math.max(j, L.cursor - 1));
+  gopSpan(g + 1); gopSpan(g + 2);
 }
 
 /* drag to look, wheel or pinch to zoom */
@@ -1475,14 +1814,24 @@ function renderNote(T, info){
   kbd('?'); text(' lists the keyboard shortcuts.');
 }
 
+/* Why the loaded .360 could not be stitched here, for the message. */
+let lensWhy = null;
+
 function showVideoError(){
   const c = vid.error ? vid.error.code : 0;
+  const raw = /\.360$/i.test(INFO.video || '');
   msg.classList.remove('hide');
   msg.textContent =
-    (c ? 'The browser refused to decode this video (media error ' + c + ').\n\n'
+    (c ? 'The browser refused to decode this video (media error ' + c + ')' +
+         (LENS.on ? ', and playing a raw .360 still needs it for the clock and the sound' : '') +
+         '.\n\n'
+       : raw ? ''
        : 'The browser plays this file\'s sound but cannot decode its picture.\n\n') +
-    (/\.360$/i.test(INFO.video || '')
-      ? 'This is the camera\'s raw .360. Stitch it first:\n\n  gmax convert ' +
+    (raw
+      ? 'This is the camera\'s raw .360' +
+        (c ? '' : ', and ' + (lensWhy ||
+          'it is not laid out as two lens strips this page can stitch')) +
+        '.\nStitch it instead:\n\n  gmax convert ' +
         shellWord(INFO.video) + ' --level\n\nand open the _equirect.mp4 it writes.'
       : 'Safari plays 10-bit HEVC; Chrome often will not.\n' +
         'Transcode a proxy and point the viewer at that:\n\n' +
@@ -1491,10 +1840,15 @@ function showVideoError(){
 }
 vid.addEventListener('error', () => { if(vid.getAttribute('src')) showVideoError(); });
 vid.addEventListener('loadeddata', () => {
-  // Chromium "plays" a file whose picture it cannot decode -- the camera's
-  // two-track .360, or HEVC without hardware support -- as sound alone, with
-  // no error, so a missing picture has to be noticed here.
-  if(!vid.videoWidth){ showVideoError(); return; }
+  // A raw .360 is drawn from its two decoded lenses, and the element is only
+  // the clock and the sound; it has nothing to say about the picture.
+  if(LENS.on) return;
+  // Chromium "plays" a file whose picture it cannot decode -- HEVC without
+  // hardware support -- as sound alone, with no error, so a missing picture
+  // has to be noticed here. A raw .360 that could not be set up for stitching
+  // would show its first lens strip as if it were the sphere, so it is
+  // refused here too.
+  if(!vid.videoWidth || INFO.lenses){ showVideoError(); return; }
   texReady = true; msg.classList.add('hide');
 });
 vid.addEventListener('loadedmetadata', () => { overviewDirty = true; renderMoments(); });
@@ -1514,6 +1868,7 @@ async function loadSession(info){
   // Whatever was playing goes, whether or not the new one loads.
   vid.pause();
   texReady = false;
+  lensStop(); lensWhy = null;
   clearFrame();
   T = null; MOMENTS = []; momentsNote = ''; track = null;
   clearClip(); resetPeaks();
@@ -1554,6 +1909,13 @@ async function loadSession(info){
   renderMapLegend();
   renderNote(T, INFO);
   overviewDirty = true;
+
+  if(INFO.lenses){
+    msg.textContent = 'reading the lenses…';
+    const why = await lensStart(token);
+    if(token !== loadToken) return;
+    lensWhy = why;
+  }
 
   msg.textContent = 'loading video…';
   vid.muted = true; $mute.textContent = '🔇';
