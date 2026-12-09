@@ -133,6 +133,51 @@ fn the_viewer_serves_a_sections_telemetry_and_video_ranges() {
         "{f}"
     );
 
+    // A raw .360, so the page stitches it from its two lens tracks.
+    let info = request(port, "/info.json", "").expect("no info");
+    let info = parse_json(&String::from_utf8_lossy(&info.body));
+    assert_eq!(info["lenses"], true, "{info}");
+    let lenses = request(port, "/lenses.json", "").expect("no lenses");
+    assert!(
+        lenses.status.starts_with("HTTP/1.1 200"),
+        "{}",
+        lenses.status
+    );
+    let l = parse_json(&String::from_utf8_lossy(&lenses.body));
+    assert_eq!(l["codec"], "hvc1.1.6.L150");
+    assert_eq!(l["geometry"]["face"], 960);
+    assert_eq!(l["geometry"]["overlap"], 64);
+    let n = l["times"].as_array().unwrap().len();
+    assert!((300..=360).contains(&n), "{n} frames in an 11 s section");
+    let keys = l["keys"].as_array().unwrap();
+    assert_eq!(keys[0], 0);
+    assert!(keys.len() >= 10, "a keyframe a second, not {}", keys.len());
+    assert!(
+        l["rotation"]["quaternion"]
+            .as_array()
+            .is_some_and(|q| q.len() == 4),
+        "{l}"
+    );
+    // Each lens's first sample, fetched as the page fetches it, is a run of
+    // length-prefixed NAL units that ends exactly where the sample does.
+    for t in l["tracks"].as_array().unwrap() {
+        assert_eq!(t["offsets"].as_array().unwrap().len(), n);
+        let at = t["offsets"][0].as_u64().unwrap();
+        let size = t["sizes"][0].as_u64().unwrap();
+        let r = request(
+            port,
+            "/video",
+            &format!("Range: bytes={at}-{}\r\n", at + size - 1),
+        )
+        .expect("no response for a sample");
+        assert_eq!(r.body.len() as u64, size);
+        let mut p = 0usize;
+        while p + 4 <= r.body.len() {
+            p += 4 + u32::from_be_bytes(r.body[p..p + 4].try_into().unwrap()) as usize;
+        }
+        assert_eq!(p, r.body.len(), "NAL lengths overrun the sample");
+    }
+
     // A ranged request, as a browser's video element makes when scrubbing.
     let r = request(port, "/video", "Range: bytes=1000-1999\r\n").expect("no response for a range");
     assert!(r.status.starts_with("HTTP/1.1 206"), "{}", r.status);

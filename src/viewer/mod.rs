@@ -13,6 +13,7 @@
 //! handful of connections to a page like this.
 
 pub mod files;
+pub mod lenses;
 pub mod load;
 
 use std::fs::File;
@@ -72,6 +73,7 @@ struct Session {
     telemetry_source: Option<String>,
     moments_json: String,
     fps: Option<f64>,
+    lenses_json: Option<String>,
 }
 
 /// How the first video was loaded, beyond what a pick would find by itself.
@@ -110,6 +112,7 @@ impl Site {
             telemetry_source: loaded.telemetry_source,
             moments_json: loaded.moments_json,
             fps: loaded.fps.filter(|f| f.is_finite() && *f > 0.0),
+            lenses_json: loaded.lenses_json,
         };
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
     }
@@ -121,6 +124,8 @@ impl Site {
         serde_json::json!({
             "session": s.as_ref().map(|s| s.id),
             "fps": s.as_ref().and_then(|s| s.fps),
+            // A raw .360, which the page stitches itself from lenses.json.
+            "lenses": s.as_ref().is_some_and(|s| s.lenses_json.is_some()),
             "telemetry": s.as_ref().and_then(|s| s.telemetry_source.clone()),
             "video": s.as_ref()
                 .and_then(|s| s.video.file_name())
@@ -216,6 +221,10 @@ fn handle(request: Request, site: &Site) {
             "/telemetry.json" => match session() {
                 Some(s) => respond_json(request, &s.telemetry_json),
                 None => respond_status(request, 404, "no video loaded"),
+            },
+            "/lenses.json" => match session().and_then(|s| s.lenses_json.clone()) {
+                Some(json) => respond_json(request, &json),
+                None => respond_status(request, 404, "not a raw .360"),
             },
             "/moments.json" => match session() {
                 Some(s) => respond_json(request, &s.moments_json),

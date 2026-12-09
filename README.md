@@ -43,8 +43,10 @@ gmax clips GS010527.360 --top 5
 # Or cut one window by hand: 30 s from twenty minutes in.
 gmax clips GS010527.360 --ss 1200 --duration 30
 
-# Watch it back with the telemetry overlaid.
+# Watch it back with the telemetry overlaid: the stitch, or the camera's
+# own .360 with no stitching at all.
 gmax viewer GS010527_equirect.mp4
+gmax viewer GS010527.360
 ```
 
 ## What each command does
@@ -291,6 +293,31 @@ Serves a WebGL 360 player with the ride's telemetry over it, on
 - **Align** — data offset, lean trim and rate, saved per video.
 
 `?` lists every shortcut.
+
+**The raw `.360`, without stitching it first.** A browser's `<video>` element
+plays only a file's first video track, and a `.360` keeps half the sphere in
+each of two. So for a `.360` the page decodes both lens tracks itself with
+WebCodecs and stitches them in its fragment shader, per pixel, with the same
+geometry as `gmax convert`: the same cube-face crops and seam cross-fade, the
+same port of `v360`, and the same `--level` rotation from the clip's mean
+gravity, so a frame matches what `convert --level` renders. The `<video>`
+element still plays the file, as the clock and the sound, so every control
+works as it does for a stitched video.
+
+The server sends the page the two tracks' sample tables, keyframes and HEVC
+decoder configuration (`/lenses.json`, 1.5 MB for a 19-minute 12 GB file), and
+the page reads samples through the ordinary byte-range route one keyframe
+group at a time: the camera interleaves the lenses frame by frame, so one
+span holds both. A keyframe every second keeps a seek to at most 30 frames of
+decoding. On an Apple-silicon Mac in Chrome it holds 30 fps, and 60 at 2×,
+and seeks anywhere in a 12 GB file in under half a second.
+
+It needs a browser whose WebCodecs can decode HEVC. Chrome only offers that
+with a hardware decoder (it is the one combination tested: Chrome on an
+Apple-silicon Mac); Safari and Windows browsers with a hardware HEVC decoder
+should qualify but are untested, and Linux usually does not. Where it cannot,
+the page says why and gives the `gmax convert` command that makes a file it
+can play.
 
 **Another video, without a restart.** `Open…` (or `B`) browses the folder the
 viewer was started on — the video's own, or `--root DIR` — and loads whatever

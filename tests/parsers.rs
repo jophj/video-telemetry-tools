@@ -750,3 +750,287 @@ fn mp4_opening_never_panics_on_truncated_or_damaged_files() {
         attempt(&d);
     }
 }
+
+// ------------------------------------------- video tracks, for in-page stitching
+
+/// The head of a Max 2 lens track's `hvcC`, with no parameter-set arrays:
+/// Main profile, level 5.0, as the camera writes it.
+const MAX2_HVCC: [u8; 23] = [
+    0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x96, 0xf0, 0x00, 0xfc,
+    0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 0x00,
+];
+
+/// How one synthetic video track differs from a well-formed lens track.
+struct Lens<'a> {
+    format: &'a [u8; 4],
+    width: u32,
+    height: u32,
+    hvcc: &'a [u8],
+    /// One-based sync sample numbers, or `None` for no `stss` at all.
+    stss: Option<&'a [u32]>,
+    /// A `ctts` with one non-zero offset, as B-frames need.
+    reordered: bool,
+    delta: u32,
+}
+
+impl Default for Lens<'_> {
+    fn default() -> Self {
+        Lens {
+            format: b"hvc1",
+            width: 3008,
+            height: 960,
+            hvcc: &MAX2_HVCC,
+            stss: Some(&[1, 4]),
+            reordered: false,
+            delta: 1001,
+        }
+    }
+}
+
+/// A video `trak` whose samples sit one per chunk at `offsets`.
+fn video_trak(id: u32, lens: &Lens, offsets: &[u32], sizes: &[u32]) -> Vec<u8> {
+    let n = sizes.len() as u32;
+    let mut tkhd = vec![0u8; 4];
+    tkhd.extend_from_slice(&u32s(&[0, 0, id, 0, 0]));
+    tkhd.extend_from_slice(&[0; 8 + 8 + 36]);
+    tkhd.extend_from_slice(&u32s(&[lens.width << 16, lens.height << 16]));
+    let mdhd = mp4_box(
+        b"mdhd",
+        &[u32s(&[0, 0, 0, 30000, n * lens.delta]), vec![0; 4]].concat(),
+    );
+    let hdlr = mp4_box(
+        b"hdlr",
+        &[u32s(&[0, 0]), b"vide".to_vec(), vec![0; 13]].concat(),
+    );
+    // SampleEntry (reserved, data reference index), then VisualSampleEntry's
+    // 70 bytes, then the decoder configuration box.
+    let config = mp4_box(b"hvcC", lens.hvcc);
+    let entry_body = [vec![0; 6], vec![0, 1], vec![0; 70], config].concat();
+    let entry = [
+        ((entry_body.len() + 8) as u32).to_be_bytes().to_vec(),
+        lens.format.to_vec(),
+        entry_body,
+    ]
+    .concat();
+    let stsd = mp4_box(b"stsd", &[u32s(&[0, 1]), entry].concat());
+    let stts = mp4_box(b"stts", &u32s(&[0, 1, n, lens.delta]));
+    let mut stsz = u32s(&[0, 0, n]);
+    stsz.extend_from_slice(&u32s(sizes));
+    let stsc = mp4_box(b"stsc", &u32s(&[0, 1, 1, 1, 1]));
+    let mut stco = u32s(&[0, n]);
+    stco.extend_from_slice(&u32s(offsets));
+    let mut boxes = vec![
+        stsd,
+        stts,
+        mp4_box(b"stsz", &stsz),
+        stsc,
+        mp4_box(b"stco", &stco),
+    ];
+    if let Some(sync) = lens.stss {
+        let mut b = u32s(&[0, sync.len() as u32]);
+        b.extend_from_slice(&u32s(sync));
+        boxes.push(mp4_box(b"stss", &b));
+    }
+    if lens.reordered {
+        boxes.push(mp4_box(b"ctts", &u32s(&[0, 2, 1, 0, n - 1, 2002])));
+    }
+    let stbl = mp4_box(b"stbl", &boxes.concat());
+    let minf = mp4_box(b"minf", &stbl);
+    let mdia = mp4_box(b"mdia", &[mdhd, hdlr, minf].concat());
+    mp4_box(b"trak", &[mp4_box(b"tkhd", &tkhd), mdia].concat())
+}
+
+/// A `.360`-shaped file: six frames of each lens, interleaved frame by frame
+/// as the camera writes them, then a moov describing `lenses`.
+fn lens_mp4(lenses: &[Lens]) -> Vec<u8> {
+    let ftyp = mp4_box(
+        b"ftyp",
+        &[b"mp41".to_vec(), vec![0; 4], b"mp41".to_vec()].concat(),
+    );
+    let frames = 6u32;
+    let sizes: Vec<Vec<u32>> = (0..lenses.len() as u32)
+        .map(|l| (0..frames).map(|i| 40 + 10 * i + l).collect())
+        .collect();
+    let mut offsets = vec![Vec::new(); lenses.len()];
+    let mut data = Vec::new();
+    let base = (ftyp.len() + 8) as u32;
+    for i in 0..frames as usize {
+        for (l, s) in sizes.iter().enumerate() {
+            offsets[l].push(base + data.len() as u32);
+            data.extend(std::iter::repeat_n(l as u8 + 1, s[i] as usize));
+        }
+    }
+    let mut moov = mvhd(0, 3_000_000_000);
+    for (l, lens) in lenses.iter().enumerate() {
+        moov.extend_from_slice(&video_trak(l as u32 + 1, lens, &offsets[l], &sizes[l]));
+    }
+    [ftyp, mp4_box(b"mdat", &data), mp4_box(b"moov", &moov)].concat()
+}
+
+#[test]
+fn a_video_track_carries_its_keyframes_and_decoder_configuration() {
+    let f = Scratch::new("video", &lens_mp4(&[Lens::default(), Lens::default()]));
+    let mp4 = Mp4::open(&f.0).unwrap();
+    let video = mp4.tracks_by_handler("vide");
+    assert_eq!(video.len(), 2);
+    let t = video[0];
+    assert_eq!((t.width, t.height), (3008, 960));
+    // stss counts from one; the track counts from zero.
+    assert_eq!(t.sync_samples.as_deref(), Some(&[0, 3][..]));
+    assert!(t.is_sync(0) && t.is_sync(3) && !t.is_sync(1));
+    assert!(!t.reordered);
+    let config = t.decoder_config.as_ref().expect("no hvcC");
+    assert_eq!(config.kind, FourCc::from_slice(b"hvcC"));
+    assert_eq!(config.body, MAX2_HVCC);
+}
+
+#[test]
+fn a_track_without_stss_is_all_keyframes_and_ctts_marks_reordering() {
+    let lens = Lens {
+        stss: None,
+        reordered: true,
+        ..Lens::default()
+    };
+    let f = Scratch::new("nostss", &lens_mp4(&[lens]));
+    let mp4 = Mp4::open(&f.0).unwrap();
+    let t = mp4.tracks_by_handler("vide")[0];
+    assert!(t.sync_samples.is_none());
+    assert!((0..6).all(|i| t.is_sync(i)));
+    assert!(t.reordered);
+}
+
+#[test]
+fn the_hevc_codec_string_is_read_from_the_hvcc_record() {
+    use gmax::viewer::lenses::hevc_codec_string;
+    // The Max 2's own record.
+    assert_eq!(
+        hevc_codec_string(b"hvc1", &MAX2_HVCC).as_deref(),
+        Some("hvc1.1.6.L150")
+    );
+    // Main 10, high tier, level 5.1, with constraint flags: the compatibility
+    // flags are bit-reversed and the constraint bytes kept up to the last
+    // non-zero one. RFC 6381's own example is hev1.2.4.H153.B0.
+    let mut main10 = MAX2_HVCC;
+    main10[1] = 0x22;
+    main10[2..6].copy_from_slice(&[0x20, 0, 0, 0]);
+    main10[6] = 0xb0;
+    main10[12] = 153;
+    assert_eq!(
+        hevc_codec_string(b"hev1", &main10).as_deref(),
+        Some("hev1.2.4.H153.B0")
+    );
+    assert_eq!(hevc_codec_string(b"hvc1", &MAX2_HVCC[..12]), None);
+}
+
+#[test]
+fn a_two_lens_file_is_described_for_the_page_to_stitch() {
+    use gmax::viewer::lenses::describe;
+    let f = Scratch::new("lenses", &lens_mp4(&[Lens::default(), Lens::default()]));
+    let d = describe(&f.0).unwrap().expect("not described");
+    assert_eq!(d["codec"], "hvc1.1.6.L150");
+    assert_eq!(d["width"], 3008);
+    assert_eq!(d["geometry"]["face"], 960);
+    assert_eq!(d["geometry"]["overlap"], 64);
+    assert_eq!(d["geometry"]["segment"], 448);
+    assert_eq!(d["geometry"]["panel"], 512);
+    assert_eq!(d["keys"], serde_json::json!([0, 3]));
+    assert_eq!(d["timescale"], 30000);
+    assert_eq!(
+        d["times"],
+        serde_json::json!([0, 1001, 2002, 3003, 4004, 5005])
+    );
+    assert_eq!(d["start"], 0.0);
+    // No GPMF, so no gravity to level by; it still plays.
+    assert!(d["rotation"].is_null());
+    let hvcc: String = MAX2_HVCC.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(d["description"], hvcc);
+
+    // Every sample the page will fetch is that lens's bytes and no other's.
+    let bytes = std::fs::read(&f.0).unwrap();
+    for (lens, t) in d["tracks"].as_array().unwrap().iter().enumerate() {
+        let offsets = t["offsets"].as_array().unwrap();
+        let sizes = t["sizes"].as_array().unwrap();
+        assert_eq!(offsets.len(), 6);
+        for (o, s) in offsets.iter().zip(sizes) {
+            let (o, s) = (o.as_u64().unwrap() as usize, s.as_u64().unwrap() as usize);
+            assert!(bytes[o..o + s].iter().all(|&b| b == lens as u8 + 1));
+        }
+    }
+}
+
+#[test]
+fn only_two_matching_hevc_strips_are_described() {
+    use gmax::viewer::lenses::describe;
+    let described = |lenses: &[Lens]| {
+        let f = Scratch::new("mismatch", &lens_mp4(lenses));
+        describe(&f.0).map(|d| d.is_some())
+    };
+    // One track, or two that are not lens strips, are ordinary videos.
+    assert!(!described(&[Lens::default()]).unwrap());
+    let wide = || Lens {
+        width: 1920,
+        height: 960,
+        ..Lens::default()
+    };
+    assert!(!described(&[wide(), wide()]).unwrap());
+
+    // Two strips the page could not stitch are refused, with a reason.
+    for (why, b) in [
+        (
+            "AVC",
+            Lens {
+                format: b"avc1",
+                ..Lens::default()
+            },
+        ),
+        (
+            "B-frames",
+            Lens {
+                reordered: true,
+                ..Lens::default()
+            },
+        ),
+        (
+            "keyframes",
+            Lens {
+                stss: Some(&[1, 5]),
+                ..Lens::default()
+            },
+        ),
+        (
+            "timing",
+            Lens {
+                delta: 1000,
+                ..Lens::default()
+            },
+        ),
+        (
+            "config",
+            Lens {
+                hvcc: &MAX2_HVCC[..13],
+                ..Lens::default()
+            },
+        ),
+    ] {
+        assert!(described(&[Lens::default(), b]).is_err(), "{why} accepted");
+    }
+}
+
+#[test]
+fn mp4_opening_never_panics_on_damaged_video_tracks() {
+    let good = lens_mp4(&[Lens::default(), Lens::default()]);
+    let f = Scratch::new("videofuzz", &good);
+    let attempt = |bytes: &[u8]| {
+        std::fs::write(&f.0, bytes).unwrap();
+        let _ = gmax::viewer::lenses::describe(&f.0);
+    };
+    for len in (0..=good.len()).step_by(7) {
+        attempt(&good[..len]);
+    }
+    let mut rng = Rng(0x8f1b_bcdc_6a2e_4d39);
+    for _ in 0..1_500 {
+        let mut d = good.clone();
+        damage(&mut d, &mut rng);
+        attempt(&d);
+    }
+}
