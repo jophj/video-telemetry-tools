@@ -74,6 +74,7 @@ struct Session {
     moments_json: String,
     fps: Option<f64>,
     lenses_json: Option<String>,
+    lenses_error: Option<String>,
 }
 
 /// How the first video was loaded, beyond what a pick would find by itself.
@@ -113,6 +114,7 @@ impl Site {
             moments_json: loaded.moments_json,
             fps: loaded.fps.filter(|f| f.is_finite() && *f > 0.0),
             lenses_json: loaded.lenses_json,
+            lenses_error: loaded.lenses_error,
         };
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(session));
     }
@@ -126,6 +128,8 @@ impl Site {
             "fps": s.as_ref().and_then(|s| s.fps),
             // A raw .360, which the page stitches itself from lenses.json.
             "lenses": s.as_ref().is_some_and(|s| s.lenses_json.is_some()),
+            // Why a .360 that is two lens strips cannot be stitched here.
+            "lensesError": s.as_ref().and_then(|s| s.lenses_error.clone()),
             "telemetry": s.as_ref().and_then(|s| s.telemetry_source.clone()),
             "video": s.as_ref()
                 .and_then(|s| s.video.file_name())

@@ -71,9 +71,16 @@ pub fn describe(path: &Path) -> anyhow::Result<Option<Value>> {
     if keys != keyframes(b) {
         anyhow::bail!("the two lens tracks have their keyframes in different places");
     }
+    if keys.is_empty() {
+        anyhow::bail!("the keyframe table (stss) could not be read");
+    }
     if keys.first() != Some(&0) {
         anyhow::bail!("the first frame is not a keyframe");
     }
+    if keys.last().is_some_and(|&k| k as usize >= a.samples.len()) {
+        anyhow::bail!("the keyframe table names frames past the end of the track");
+    }
+    check_interleaved(a, b, &keys)?;
     let config = a
         .decoder_config
         .as_ref()
@@ -129,6 +136,43 @@ pub fn describe(path: &Path) -> anyhow::Result<Option<Value>> {
             "quaternion": gpu::quaternion(r, ROTATION_ORDER),
         })),
     })))
+}
+
+/// Room a GOP's span may take beyond twice its lens samples, for the audio
+/// and metadata chunks the camera interleaves between them.
+const GOP_SLACK: u64 = 8 << 20;
+
+/// Check that each GOP of both lenses lies in one compact span of the file.
+///
+/// The page fetches a GOP as the one span from its first byte to its last,
+/// in either track. The camera interleaves the lenses frame by frame, so that
+/// span is little more than the GOP itself; a file with one track written
+/// after the other would make it most of the file.
+fn check_interleaved(a: &Track, b: &Track, keys: &[u32]) -> anyhow::Result<()> {
+    let n = a.samples.len();
+    for (g, &k) in keys.iter().enumerate() {
+        // A damaged stss may name samples past the end; it cannot index them.
+        let from = (k as usize).min(n);
+        let to = keys
+            .get(g + 1)
+            .map_or(n, |&k| (k as usize).min(n))
+            .max(from);
+        let (mut lo, mut hi, mut bytes) = (u64::MAX, 0u64, 0u64);
+        for s in [a, b].iter().flat_map(|t| &t.samples[from..to]) {
+            lo = lo.min(s.offset);
+            hi = hi.max(s.offset + u64::from(s.size));
+            bytes += u64::from(s.size);
+        }
+        if hi > lo && hi - lo > 2 * bytes + GOP_SLACK {
+            anyhow::bail!(
+                "the two lens tracks are not interleaved: keyframe group {g} spreads {} MB \
+                 of the file for {} MB of frames",
+                (hi - lo) >> 20,
+                bytes >> 20
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Zero-based keyframe indices; every sample when the track has no `stss`.

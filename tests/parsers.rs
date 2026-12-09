@@ -513,6 +513,25 @@ fn a_track_with_a_broken_sample_table_is_skipped_not_fatal() {
 }
 
 #[test]
+fn a_truncated_stss_or_ctts_keeps_the_track_and_trusts_it_least() {
+    let bytes = mp4_bytes(&two_payloads(), |offset, sizes| {
+        let mut t = Tables::one_chunk(offset, sizes);
+        // Each claims a thousand entries and holds one.
+        let stss = mp4_box(b"stss", &u32s(&[0, 1000, 1]));
+        let ctts = mp4_box(b"ctts", &u32s(&[0, 1000, 2, 0]));
+        t.stco = [t.stco, stss, ctts].concat();
+        vec![gpmd_trak(4, sizes.len() as u32, &t)]
+    });
+    let f = Scratch::new("truncated-stss", &bytes);
+    let mp4 = Mp4::open(&f.0).unwrap();
+    let track = mp4.gpmd_track().expect("the track must survive its stss");
+    assert_eq!(track.samples.len(), 2);
+    assert_eq!(track.sync_samples.as_deref(), Some(&[][..]));
+    assert!(track.reordered);
+    assert_eq!(mp4.warnings.len(), 2, "{:?}", mp4.warnings);
+}
+
+#[test]
 fn a_uniform_sample_size_that_cannot_fit_the_file_is_refused() {
     // A billion samples of a megabyte each: taken at its word this is a
     // four-gigabyte table of sizes, allocated before anything is checked.

@@ -450,10 +450,14 @@ function gopSpan(g){
                if(LENS === L && ++L.errors > 5) lensFail(err.message); });
     L.gops.set(g, e);
     if(L.gops.size > LENS_GOPS){
-      // Forget the span furthest from where playback is.
+      // Forget the span furthest from where playback is, behind it before
+      // ahead of it at equal distance, and never the one just asked for:
+      // dropping that would have it fetched again on the next frame.
       const here = gopOf(L.want);
+      const dist = k => Math.abs(k - here) + (k < here ? 0.5 : 0);
       let far = null;
-      for(const k of L.gops.keys()) if(far === null || Math.abs(k - here) > Math.abs(far - here)) far = k;
+      for(const k of L.gops.keys())
+        if(k !== g && (far === null || dist(k) > dist(far))) far = k;
       L.gops.delete(far);
     }
   }
@@ -1846,9 +1850,11 @@ vid.addEventListener('loadeddata', () => {
   // Chromium "plays" a file whose picture it cannot decode -- HEVC without
   // hardware support -- as sound alone, with no error, so a missing picture
   // has to be noticed here. A raw .360 that could not be set up for stitching
-  // would show its first lens strip as if it were the sphere, so it is
-  // refused here too.
-  if(!vid.videoWidth || INFO.lenses){ showVideoError(); return; }
+  // -- whether the page or the server turned it down -- would show its first
+  // lens strip as if it were the sphere, so it is refused here too.
+  if(!vid.videoWidth || INFO.lenses || /\.360$/i.test(INFO.video || '')){
+    showVideoError(); return;
+  }
   texReady = true; msg.classList.add('hide');
 });
 vid.addEventListener('loadedmetadata', () => { overviewDirty = true; renderMoments(); });
@@ -1868,7 +1874,9 @@ async function loadSession(info){
   // Whatever was playing goes, whether or not the new one loads.
   vid.pause();
   texReady = false;
-  lensStop(); lensWhy = null;
+  lensStop();
+  // Why the server would not describe this .360's lenses, if it would not.
+  lensWhy = INFO.lensesError || null;
   clearFrame();
   T = null; MOMENTS = []; momentsNote = ''; track = null;
   clearClip(); resetPeaks();

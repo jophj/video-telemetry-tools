@@ -106,11 +106,11 @@ pub struct Track {
     pub edits: Vec<Edit>,
     /// Zero-based indices of the sync samples (keyframes) from `stss`, or
     /// `None` when the track has no `stss`, which makes every sample a sync
-    /// sample.
+    /// sample. Empty when the `stss` could not be read.
     pub sync_samples: Option<Vec<u32>>,
     /// True when `ctts` shifts any sample's presentation time off its decode
     /// time, which is what B-frames need. [`Sample::dts`] is then not the
-    /// presentation order.
+    /// presentation order. Also true when the `ctts` could not be read.
     pub reordered: bool,
     /// The decoder configuration record of a visual sample entry (`hvcC`,
     /// `avcC`), which a decoder needs before the first sample.
@@ -558,30 +558,45 @@ impl SampleTables {
                     }
                     t.decoder_config = visual_decoder_config(body, warnings);
                 }
+                // Only in-page stitching reads stss and ctts, so a damaged
+                // one costs that alone, not the whole file: it is warned of
+                // and read as the least the track can be trusted with.
                 b"stss" => {
-                    let mut r = Reader::new(body, "stss");
-                    r.skip(4)?;
-                    let n = r.count(4)?;
-                    let mut sync = Vec::with_capacity(n);
-                    for _ in 0..n {
-                        // stss numbers samples from 1; 0 is not a sample.
-                        if let Some(i) = r.u32()?.checked_sub(1) {
-                            sync.push(i);
+                    let parse = || -> Result<Vec<u32>> {
+                        let mut r = Reader::new(body, "stss");
+                        r.skip(4)?;
+                        let n = r.count(4)?;
+                        let mut sync = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            // stss numbers samples from 1; 0 is not a sample.
+                            if let Some(i) = r.u32()?.checked_sub(1) {
+                                sync.push(i);
+                            }
                         }
-                    }
-                    sync.sort_unstable();
-                    t.sync_samples = Some(sync);
+                        sync.sort_unstable();
+                        Ok(sync)
+                    };
+                    t.sync_samples = Some(parse().unwrap_or_else(|e| {
+                        warnings.push(format!("{e}; treating no sample as a keyframe"));
+                        Vec::new()
+                    }));
                 }
                 b"ctts" => {
-                    let mut r = Reader::new(body, "ctts");
-                    r.skip(4)?;
-                    let n = r.count(8)?;
-                    for _ in 0..n {
-                        let _count = r.u32()?;
-                        if r.u32()? != 0 {
-                            t.reordered = true;
+                    let parse = || -> Result<bool> {
+                        let mut r = Reader::new(body, "ctts");
+                        r.skip(4)?;
+                        let n = r.count(8)?;
+                        let mut reordered = false;
+                        for _ in 0..n {
+                            let _count = r.u32()?;
+                            reordered |= r.u32()? != 0;
                         }
-                    }
+                        Ok(reordered)
+                    };
+                    t.reordered = parse().unwrap_or_else(|e| {
+                        warnings.push(format!("{e}; assuming the track reorders frames"));
+                        true
+                    });
                 }
                 b"stts" => {
                     let mut r = Reader::new(body, "stts");
