@@ -286,14 +286,11 @@ fn cut(
     Ok(())
 }
 
-/// The test binary's sibling `gmax`, the binary under test.
+/// The `gmax` binary under test.
 pub fn gmax_binary() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test binary path");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join(if cfg!(windows) { "gmax.exe" } else { "gmax" })
+    // Cargo builds the binary for integration tests and names it here; the
+    // test executable no longer sits beside it under every build-dir layout.
+    PathBuf::from(env!("CARGO_BIN_EXE_gmax"))
 }
 
 fn modified(p: &Path) -> Option<SystemTime> {
