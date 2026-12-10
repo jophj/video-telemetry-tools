@@ -32,6 +32,9 @@ pub struct Loaded {
     /// For a raw `.360`, what the page needs to decode and stitch both lens
     /// tracks itself (see [`super::lenses`]); `None` for any other video.
     pub lenses_json: Option<String>,
+    /// For a `.360` that is two lens strips the page cannot stitch, why not,
+    /// so the page can say so instead of a generic message.
+    pub lenses_error: Option<String>,
 }
 
 /// Load a video and its telemetry.
@@ -81,31 +84,33 @@ pub fn load(
         anyhow::bail!("{} is not a file", video.display());
     }
 
+    let (lenses_json, lenses_error) = lenses_json(video);
     Ok(Loaded {
         video: video.to_path_buf(),
         telemetry_json: rendered.json,
         telemetry_source: source.file_name().map(|s| s.to_string_lossy().to_string()),
         moments_json: moments_json(rendered.samples, opts.top),
         fps: frame_rate(video),
-        lenses_json: lenses_json(video),
+        lenses_json,
+        lenses_error,
     })
 }
 
-/// The lens description of a raw `.360`, or `None` for any other video.
+/// The lens description of a raw `.360`, or `None` for any other video,
+/// and for a `.360` that cannot be stitched in the page, why not.
 ///
-/// A `.360` that cannot be stitched in the page is still served: the page
-/// then says it cannot show it and how to stitch it, and the reason is here
-/// on stderr.
-fn lenses_json(video: &Path) -> Option<String> {
+/// Such a `.360` is still served: the page then says it cannot show it, why,
+/// and how to stitch it. The reason also goes to stderr.
+fn lenses_json(video: &Path) -> (Option<String>, Option<String>) {
     match super::lenses::describe(video) {
         Ok(Some(v)) => {
             eprintln!("gmax: raw .360, so the page stitches its two lenses itself");
-            Some(v.to_string())
+            (Some(v.to_string()), None)
         }
-        Ok(None) => None,
+        Ok(None) => (None, None),
         Err(e) => {
             eprintln!("gmax: this .360 cannot be stitched in the page: {e:#}");
-            None
+            (None, Some(format!("{e:#}")))
         }
     }
 }

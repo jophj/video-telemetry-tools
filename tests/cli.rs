@@ -10,13 +10,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn binary() -> PathBuf {
-    // The test binary lives beside the one under test.
-    let mut p = std::env::current_exe().expect("test binary path");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join(if cfg!(windows) { "gmax.exe" } else { "gmax" })
+    // Cargo builds the binary for integration tests and names it here; the
+    // test executable no longer sits beside it under every build-dir layout.
+    PathBuf::from(env!("CARGO_BIN_EXE_gmax"))
 }
 
 fn run(args: &[&str]) -> Output {
